@@ -20,6 +20,7 @@ from typing import Any, Dict, Iterable, Optional
 
 from core.client import BridgeClient
 
+__version__ = "7.0.0"
 PROJECT_ROOT = Path(__file__).resolve().parent
 PLUGIN_SOURCE = PROJECT_ROOT / "ida_plugin" / "ph4ntom_ida_bridge.py"
 SCHEMA_SOURCE = next(
@@ -321,6 +322,7 @@ def _wait_for_bridge(client: BridgeClient, timeout: float) -> Dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Control IDA Pro through ph4ntom IDA Bridge")
+    parser.add_argument("--version", action="version", version=f"ph4ntom-ida {__version__}")
     parser.add_argument("--url", default=None, help="Bridge URL (default: IDA_BRIDGE_URL or localhost)")
     parser.add_argument("--timeout", type=float, default=30, help="HTTP timeout in seconds")
     parser.add_argument("--token", default=None, help="Bearer token override")
@@ -401,6 +403,35 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--headless", action="store_true", help="Pass IDA's autonomous-analysis flag")
     launch.add_argument("--wait", action="store_true", help="Wait until the bridge responds")
     launch.add_argument("--wait-timeout", type=float, default=120)
+
+    headless = sub.add_parser("headless", help="Open a binary in a managed background IDA session (idalib/idat)")
+    headless.add_argument("binary", nargs="?", help="Binary or .i64/.idb to open (omit with --check)")
+    headless.add_argument("--mode", choices=("prefer_headless", "prefer_gui", "idalib", "idat", "gui"),
+                          default="prefer_headless", help="Session backend preference (default: prefer_headless)")
+    headless.add_argument("--no-wait-analysis", action="store_true", help="Return before auto-analysis completes")
+    headless.add_argument("--idle-timeout", type=int, default=None,
+                          help="Close the session after N idle seconds (0 disables; default 3600, GUI 0)")
+    headless.add_argument("--ida-dir", help="IDA installation directory")
+    headless.add_argument("--startup-timeout", type=float, default=180, help="Seconds to wait for the bridge")
+    headless.add_argument("--check", action="store_true", help="Report idalib/idat availability and exit")
+
+    headless_close = sub.add_parser("headless-close", help="Close a managed session by port, PID or binary name")
+    headless_close.add_argument("target")
+    headless_close.add_argument("--no-save", action="store_true", help="Discard unsaved database changes")
+    headless_close.add_argument("--close-timeout", type=float, default=None,
+                                help="Seconds to wait for exit (default 300 with save, 60 without)")
+    headless_close.add_argument("--force", action="store_true", help="Terminate the process if it does not exit")
+
+    mcp_config = sub.add_parser("mcp-config", help="Generate or install the MCP server entry for a client")
+    mcp_config.add_argument("--client", required=True, choices=("claude", "cursor", "windsurf", "codex", "antigravity"))
+    mcp_config.add_argument("--install", action="store_true", help="Merge the entry into the client's config file")
+    mcp_config.add_argument("--config", default=None, help="Explicit config file path override")
+    mcp_config.add_argument("--name", default="ida-bridge", help="Server key in the config (default: ida-bridge)")
+    mcp_config.add_argument("--python", default=None, help="Interpreter for the MCP server (default: this one)")
+
+    int_conv = sub.add_parser("int-convert", help="Exact hex/dec/signed/endianness/float conversions (offline)")
+    int_conv.add_argument("values", nargs="+", help="Values such as 0x7fffffff, -1, 'de ad be ef', 1.5")
+    int_conv.add_argument("--size", type=int, default=0, choices=(0, 1, 2, 4, 8, 16), help="Force byte width")
     return parser
 
 
@@ -515,10 +546,51 @@ def _launch(args: argparse.Namespace, client: BridgeClient) -> Dict[str, Any]:
     return result
 
 
+def _offline_command(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
+    """Commands that never talk to an already-running bridge."""
+    if args.command == "headless":
+        from core import headless as headless_mod
+
+        if args.check:
+            return headless_mod.status()
+        if not args.binary:
+            raise ValueError("Provide a binary path or --check")
+        try:
+            return headless_mod.open_session(
+                args.binary, mode=args.mode, auto_wait_analysis=not args.no_wait_analysis,
+                idle_timeout_sec=args.idle_timeout, ida_dir=args.ida_dir, startup_timeout=args.startup_timeout)
+        except headless_mod.HeadlessError as exc:
+            return {"success": False, "error": str(exc)}
+    if args.command == "headless-close":
+        from core import headless as headless_mod
+
+        try:
+            return headless_mod.close_session(args.target, save=not args.no_save, timeout=args.close_timeout,
+                                              force=args.force)
+        except headless_mod.HeadlessError as exc:
+            return {"success": False, "error": str(exc)}
+    if args.command == "mcp-config":
+        from core.mcp_config import configure
+
+        return configure(args.client, install=args.install, config_path=args.config, name=args.name,
+                         python=args.python)
+    if args.command == "int-convert":
+        from core.int_convert import convert_values
+
+        result = convert_values(list(args.values), args.size or None)
+        result["success"] = result["errors"] == 0
+        return result
+    return None
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        offline = _offline_command(args)
+        if offline is not None:
+            return format_output(offline, args.compact)
+
         if args.command == "install-skill":
             result = install_skill(runtime=args.runtime, dest=args.dest, force=args.force)
             return format_output(result, args.compact)

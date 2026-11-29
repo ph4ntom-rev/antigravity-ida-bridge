@@ -53,7 +53,7 @@ except ImportError:
 
 HOST = "127.0.0.1"
 PORT = 13370
-BRIDGE_VERSION = "6.4.0"
+BRIDGE_VERSION = "7.0.0"
 try:
     IDA_VERSION = ida_kernwin.get_kernel_version() if hasattr(ida_kernwin, 'get_kernel_version') else "unknown"
 except Exception:
@@ -321,6 +321,12 @@ def _require_dbg_control_allowed():
 # ─── Thread-Safe Execution ───────────────────────────────────────────────────
 
 _sync_context = threading.local()
+# Set by core/idalib_worker.py when the bridge runs inside a headless idalib
+# process: callable(wrapper, write) -> int that runs `wrapper` on the kernel thread.
+_MAIN_THREAD_EXECUTOR = None
+# Set by core/idalib_worker.py: callable(save=bool) that closes the database and
+# terminates the worker. GUI/idat sessions use idc.qexit() instead.
+_SESSION_EXIT_HOOK = None
 
 
 def _run_synced(func, write):
@@ -346,10 +352,20 @@ def _run_synced(func, write):
             exc_holder[0] = RuntimeError(f"Internal server error ({type(exc).__name__})")
         finally:
             del _sync_context.write
+            if write:
+                # Any bridge-originated write may rename, patch, create or delete
+                # items; cached list scans must never outlive it.
+                _bump_db_generation("bridge_write")
             completed[0] = True
         return 0  # execute_sync callbacks must return an integer.
 
-    status = ida_kernwin.execute_sync(wrapper, ida_kernwin.MFF_WRITE if write else ida_kernwin.MFF_READ)
+    executor = _MAIN_THREAD_EXECUTOR
+    if executor is not None:
+        # idalib worker: the kernel is single-threaded and owned by the worker's
+        # main loop, which drains this queue instead of IDA's UI event loop.
+        status = executor(wrapper, write)
+    else:
+        status = ida_kernwin.execute_sync(wrapper, ida_kernwin.MFF_WRITE if write else ida_kernwin.MFF_READ)
     if status == -1 or not completed[0]:
         raise RuntimeError("IDA rejected main-thread execution")
     if exc_holder[0] is not None:
@@ -458,6 +474,7 @@ def get_info():
         return {
             "filename": ida_nalt.get_root_filename() if hasattr(ida_nalt, 'get_root_filename') else None,
             "filepath": ida_nalt.get_input_file_path() if hasattr(ida_nalt, 'get_input_file_path') else None,
+            "idb_path": idc.get_idb_path() if hasattr(idc, 'get_idb_path') else None,
             "processor": procname,
             "bitness": 64 if is_64 else (32 if is_32 else 16),
             "file_type": ida_loader_type(),
@@ -492,25 +509,24 @@ def get_functions(filter_str=None, start_ea=None, end_ea=None):
     def _inner():
         funcs = []
         count = 0
-        for ea in idautils.Functions():
+        snapshot, cached = _functions_snapshot_inner()
+        for ea, name, size in snapshot:
             if start_ea is not None and ea < start_ea:
                 continue
             if end_ea is not None and ea >= end_ea:
                 continue
-            name = ida_funcs.get_func_name(ea) or ""
             if matcher and not matcher(name):
                 continue
             if count >= MAX_FUNCTIONS:
                 break
-            f = ida_funcs.get_func(ea)
             funcs.append({
                 "ea": hex(ea),
                 "module_rva": _format_module_rva_inner(ea),
                 "name": name,
-                "size": f.size() if f else 0,
+                "size": size,
             })
             count += 1
-        return {"functions": funcs, "total": count, "truncated": count >= MAX_FUNCTIONS}
+        return {"functions": funcs, "total": count, "truncated": count >= MAX_FUNCTIONS, "cached": cached}
     return safe_read(_inner)
 
 def get_pseudocode(ea):
@@ -749,36 +765,24 @@ def get_strings(filter_regex=None, offset=0, limit=MAX_STRINGS, start_ea=None, e
     limit = bounded_int(MAX_STRINGS if limit is None else limit, 'limit', 1, 10000)
     matcher = _compile_text_matcher(filter_regex)
     def _inner():
-        import ida_strlist
-        qty = ida_strlist.get_strlist_qty() if hasattr(ida_strlist, 'get_strlist_qty') else 0
-        if refresh or qty == 0:
-            ida_strlist.build_strlist()
-            qty = ida_strlist.get_strlist_qty()
-        sl = ida_strlist.string_info_t()
+        snapshot, cached = _strings_snapshot_inner(refresh)
         result = []
         matched_total = 0
-        for i in range(qty):
-            if ida_strlist.get_strlist_item(sl, i):
-                if start_ea is not None and sl.ea < start_ea:
-                    continue
-                if end_ea is not None and sl.ea >= end_ea:
-                    continue
-                s = ida_bytes.get_strlit_contents(sl.ea, sl.length, getattr(sl, 'strtype', getattr(sl, 'type', 0)))
-                if s is not None:
-                    try:
-                        text = s.decode("utf-8", errors="replace")
-                    except Exception:
-                        text = str(s)
-                    if matcher and not matcher(text):
-                        continue
-                    if offset <= matched_total < offset + limit:
-                        result.append({
-                            "ea": hex(sl.ea),
-                            "module_rva": _format_module_rva_inner(sl.ea),
-                            "value": text,
-                            "length": sl.length,
-                        })
-                    matched_total += 1
+        for str_ea, str_len, text in snapshot:
+            if start_ea is not None and str_ea < start_ea:
+                continue
+            if end_ea is not None and str_ea >= end_ea:
+                continue
+            if matcher and not matcher(text):
+                continue
+            if offset <= matched_total < offset + limit:
+                result.append({
+                    "ea": hex(str_ea),
+                    "module_rva": _format_module_rva_inner(str_ea),
+                    "value": text,
+                    "length": str_len,
+                })
+            matched_total += 1
         return {
             "strings": result,
             "offset": offset,
@@ -786,6 +790,7 @@ def get_strings(filter_regex=None, offset=0, limit=MAX_STRINGS, start_ea=None, e
             "returned": len(result),
             "total": matched_total,
             "truncated": (offset + len(result)) < matched_total,
+            "cached": cached,
         }
     return safe_read(_inner)
 
@@ -1400,8 +1405,10 @@ def set_func_type(ea, type_str):
 _BATCH_FIELDS = {
     "rename-func": ("name",), "comment-func": ("comment",), "comment": ("comment",),
     "rename-var": ("old", "new"), "create-struct": ("definition",), "set-type": ("type",),
+    "patch-bytes": ("bytes",), "patch-asm": ("assembly",),
 }
-_BATCH_REVERSIBLE = {"rename-func", "comment-func", "comment"}
+_BATCH_REVERSIBLE = {"rename-func", "comment-func", "comment", "patch-bytes", "patch-asm"}
+_BATCH_PATCH_OPS = {"patch-bytes", "patch-asm"}
 
 
 def execute_batch(mutations, dry_run=False, mode="rollback"):
@@ -1432,6 +1439,8 @@ def execute_batch(mutations, dry_run=False, mode="rollback"):
                     allowed.add("ea")
                 if op in ("comment", "comment-func"):
                     allowed.add("repeatable")
+                if op == "patch-asm":
+                    allowed.add("nop_pad")
                 if set(mut) - allowed:
                     raise ValueError("Unexpected mutation fields")
                 for field in _BATCH_FIELDS[op]:
@@ -1473,6 +1482,12 @@ def execute_batch(mutations, dry_run=False, mode="rollback"):
                     planned_names.add(name)
                 if op == "rename-var" and not HAS_HEXRAYS:
                     raise ValueError("Hex-Rays is not available")
+                if op in _BATCH_PATCH_OPS:
+                    item["new_bytes"] = _prepare_batch_patch_inner(item)
+                    new_end = item["ea"] + len(item["new_bytes"]) // 2
+                    if any(prev["op"] in _BATCH_PATCH_OPS and prev["ea"] < new_end
+                           and item["ea"] < prev["ea"] + len(prev["new_bytes"]) // 2 for prev in prepared):
+                        raise ValueError("Overlapping patch ranges in one batch")
                 prepared.append(item)
             except Exception as exc:
                 return {"status": "error", "success": False, "phase": "validation", "failed_at": i,
@@ -1502,6 +1517,8 @@ def execute_batch(mutations, dry_run=False, mode="rollback"):
                     result = rename_local_var(ea, item["old"], item["new"])
                 elif op == "create-struct":
                     result = create_struct(item["definition"])
+                elif op in _BATCH_PATCH_OPS:
+                    result = _apply_batch_patch_inner(item)
                 else:
                     result = set_func_type(ea, item["type"])
                 if not isinstance(result, dict) or result.get("error") or result.get("success") is not True:
@@ -1522,6 +1539,8 @@ def execute_batch(mutations, dry_run=False, mode="rollback"):
 
 def _batch_read_value(item):
     ea, op = item["ea"], item["op"]
+    if op in _BATCH_PATCH_OPS:
+        return ida_bytes.get_bytes(ea, len(bytes.fromhex(item["new_bytes"])))
     if op == "rename-func":
         return ida_name.get_name(ea)
     getter = idc.get_func_cmt if op == "comment-func" else idc.get_cmt
@@ -1537,7 +1556,13 @@ def _do_rollback(actions):
             if _batch_read_value(item) == value:
                 entry.update(success=True, changed=False)
             else:
-                if item["op"] == "rename-func":
+                if item["op"] in _BATCH_PATCH_OPS:
+                    ok = value is not None
+                    if ok:
+                        ida_bytes.patch_bytes(item["ea"], value)
+                        if item["op"] == "patch-asm" and ida_bytes.is_code(ida_bytes.get_flags(item["ea"])):
+                            _redecode_patch_inner(item["ea"], len(value))
+                elif item["op"] == "rename-func":
                     ok = ida_name.set_name(item["ea"], value, ida_name.SN_NOWARN)
                 else:
                     setter = idc.set_func_cmt if item["op"] == "comment-func" else idc.set_cmt
@@ -1841,6 +1866,7 @@ def patch_bytes_at(ea, hex_bytes):
     def _inner():
         if ida_bytes.get_bytes(ea, len(data)) is None:
             return {'success': False, 'error': 'Patch range must contain initialized bytes'}
+        _create_undo_point_inner("patch_bytes", ea)
         ida_bytes.patch_bytes(ea, data)
         ok = ida_bytes.get_bytes(ea, len(data)) == data
         return {"success": ok, "ea": hex(ea), "size": len(data), "patched": hex_bytes}
@@ -4109,21 +4135,20 @@ def get_functions_paginated(offset=0, limit=500, filter_str=None, start_ea=None,
     def _inner():
         funcs = []
         total = 0
-        for ea in idautils.Functions():
+        snapshot, cached = _functions_snapshot_inner()
+        for ea, name, size in snapshot:
             if start_ea is not None and ea < start_ea:
                 continue
             if end_ea is not None and ea >= end_ea:
                 continue
-            name = ida_funcs.get_func_name(ea) or ""
             if matcher and not matcher(name):
                 continue
             if total >= offset and len(funcs) < limit:
-                f = ida_funcs.get_func(ea)
                 funcs.append({
                     "ea": hex(ea),
                     "module_rva": _format_module_rva_inner(ea),
                     "name": name,
-                    "size": f.size() if f else 0,
+                    "size": size,
                 })
             total += 1
         return {
@@ -4133,6 +4158,7 @@ def get_functions_paginated(offset=0, limit=500, filter_str=None, start_ea=None,
             "returned": len(funcs),
             "total": total,
             "has_more": (offset + len(funcs)) < total,
+            "cached": cached,
         }
     return safe_read(_inner)
 
@@ -4439,6 +4465,1045 @@ def get_analyze_context(ea):
     return safe_read(_inner)
 
 
+# ─── v7.0.0: Scan Cache, Managed Sessions & Surgical RE Primitives ───────────
+
+def _env_int(name, default, minimum, maximum):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, value))
+
+
+# Sessions launched by core/headless.py (idalib worker, background idat, or a
+# supervised GUI) export these variables. User-started IDA sessions are never
+# "managed": they cannot be closed over HTTP and never expire. The values are
+# captured once and removed from os.environ so processes started by IDA
+# (debuggees, a second IDA) never inherit the managed-session identity.
+MANAGED_SESSION = _env_flag("IDA_BRIDGE_MANAGED_SESSION", False)
+SESSION_MODE = ((os.environ.get("IDA_BRIDGE_SESSION_MODE") or "").strip().lower() or None) if MANAGED_SESSION else None
+if SESSION_MODE not in (None, "idalib", "idat", "gui"):
+    SESSION_MODE = "gui"
+HEADLESS_SESSION = bool(MANAGED_SESSION and SESSION_MODE in ("idalib", "idat"))
+IDLE_TIMEOUT_SEC = _env_int("IDA_BRIDGE_IDLE_TIMEOUT", 0, 0, 7 * 86400) if MANAGED_SESSION else 0
+IDLE_SAVE = _env_flag("IDA_BRIDGE_IDLE_SAVE", True)
+SESSION_NONCE = (os.environ.get("IDA_BRIDGE_SESSION_NONCE") or "").strip()[:64] if MANAGED_SESSION else ""
+if MANAGED_SESSION:
+    for _managed_var in ("IDA_BRIDGE_MANAGED_SESSION", "IDA_BRIDGE_SESSION_MODE", "IDA_BRIDGE_IDLE_TIMEOUT",
+                         "IDA_BRIDGE_SESSION_NONCE", "IDA_BRIDGE_PLUGIN_PATH"):
+        os.environ.pop(_managed_var, None)
+
+_activity_lock = threading.Lock()
+_last_activity = _time.monotonic()
+_inflight_requests = 0
+_session_exit_started = threading.Event()
+_session_exit_lock = threading.Lock()
+_idle_thread = None
+
+
+def _note_request_begin():
+    global _last_activity, _inflight_requests
+    with _activity_lock:
+        _inflight_requests += 1
+        _last_activity = _time.monotonic()
+
+
+def _note_request_end():
+    global _last_activity, _inflight_requests
+    with _activity_lock:
+        _inflight_requests = max(0, _inflight_requests - 1)
+        _last_activity = _time.monotonic()
+
+
+def _idle_snapshot():
+    with _activity_lock:
+        return _time.monotonic() - _last_activity, _inflight_requests
+
+
+def _touch_activity():
+    global _last_activity
+    with _activity_lock:
+        _last_activity = _time.monotonic()
+
+
+def _request_session_exit(save, reason):
+    """Close a managed session asynchronously so the HTTP reply can be flushed first.
+
+    The database is written exactly once, by the exit path: idalib closes it
+    with close_database(save), the idat worker saves before qexit, and a
+    supervised GUI is left to IDA's normal save-on-exit (DBFL_KILL discards).
+    """
+    if not MANAGED_SESSION:
+        return False
+    with _session_exit_lock:
+        if _session_exit_started.is_set():
+            return False
+        _session_exit_started.set()
+    effective_save = bool(save) and not READ_ONLY
+
+    def _worker():
+        _time.sleep(0.3)
+        hook = _SESSION_EXIT_HOOK
+        if hook is not None:
+            try:
+                hook(save=effective_save)
+            except Exception:
+                pass
+            return
+
+        def _quit():
+            try:
+                if not effective_save:
+                    import ida_loader
+                    # Discard unpacked changes; a previously packed IDB stays intact.
+                    ida_loader.set_database_flag(ida_loader.DBFL_KILL)
+            except Exception:
+                pass
+            idc.qexit(0)
+            return 0
+
+        try:
+            ida_kernwin.execute_sync(_quit, ida_kernwin.MFF_WRITE | getattr(ida_kernwin, 'MFF_NOWAIT', 0))
+        except Exception:
+            pass
+
+    try:
+        ida_kernwin.msg(f"[ph4ntom] Managed session closing ({reason}, save={effective_save}).\n")
+    except Exception:
+        pass
+    threading.Thread(target=_worker, name="ph4ntom-session-exit", daemon=True).start()
+    return True
+
+
+def _idle_watchdog_loop():
+    interval = max(1.0, min(5.0, IDLE_TIMEOUT_SEC / 10.0))
+    while not _session_exit_started.is_set():
+        _time.sleep(interval)
+        if _server is None:
+            # Server toggled off (Ctrl+Shift+A): never expire a session nobody can reach.
+            _touch_activity()
+            continue
+        idle_for, inflight = _idle_snapshot()
+        if inflight == 0 and idle_for >= IDLE_TIMEOUT_SEC:
+            _request_session_exit(IDLE_SAVE, "idle_timeout")
+            return
+
+
+def _start_idle_watchdog():
+    global _idle_thread
+    if not MANAGED_SESSION or IDLE_TIMEOUT_SEC <= 0 or _idle_thread is not None:
+        return
+    _idle_thread = threading.Thread(target=_idle_watchdog_loop, name="ph4ntom-idle-ttl", daemon=True)
+    _idle_thread.start()
+
+
+def session_info_api():
+    idle_for, inflight = _idle_snapshot()
+    return {
+        "managed": MANAGED_SESSION,
+        "headless": HEADLESS_SESSION,
+        "mode": SESSION_MODE,
+        "idle_timeout_sec": IDLE_TIMEOUT_SEC,
+        "idle_save": IDLE_SAVE,
+        "idle_for_sec": round(idle_for, 1),
+        "inflight_requests": inflight,
+        "closing": _session_exit_started.is_set(),
+        "pid": os.getpid(),
+        "nonce": SESSION_NONCE or None,
+    }
+
+
+def close_session_api(save=True):
+    if type(save) is not bool:
+        raise ValueError("save must be a boolean")
+    if not MANAGED_SESSION:
+        raise PermissionError(
+            "Only sessions launched by open_headless_session / 'ph4ntom-ida headless' can be closed over HTTP. "
+            "Close interactive IDA sessions from the IDA user interface."
+        )
+    if save and READ_ONLY:
+        raise PermissionError("Bridge is configured read-only; close with save=false")
+    if _session_exit_started.is_set():
+        return {"success": True, "closing": True, "already_closing": True}
+    started = _request_session_exit(save, "close_request")
+    return {"success": True, "closing": True, "already_closing": not started,
+            "saved": "on_exit" if save else False, "mode": SESSION_MODE, "pid": os.getpid()}
+
+
+# ── In-memory scan cache with generation-based invalidation ──────────────────
+
+_db_generation = 0
+_CACHE_DISABLED = False  # set when IDB hooks cannot be installed (no invalidation source)
+_scan_cache = {}
+_scan_cache_lock = threading.Lock()
+_scan_cache_stats = {"hits": 0, "misses": 0, "invalidations": 0, "last_invalidation": None}
+
+
+def _bump_db_generation(reason=None):
+    """Invalidate every cached scan. Called from bridge writes and IDB hooks."""
+    global _db_generation
+    with _scan_cache_lock:
+        _db_generation += 1
+        _scan_cache.clear()
+        _scan_cache_stats["invalidations"] += 1
+        _scan_cache_stats["last_invalidation"] = reason
+
+
+def _cache_lookup(key):
+    with _scan_cache_lock:
+        if _CACHE_DISABLED:
+            _scan_cache_stats["misses"] += 1
+            return None, _db_generation
+        entry = _scan_cache.get(key)
+        if entry is not None and entry[0] == _db_generation:
+            _scan_cache_stats["hits"] += 1
+            return entry[1], _db_generation
+        _scan_cache_stats["misses"] += 1
+        return None, _db_generation
+
+
+def _cache_store(key, value, generation):
+    with _scan_cache_lock:
+        # A hook may have fired while the snapshot was being built.
+        if generation == _db_generation:
+            _scan_cache[key] = (generation, value)
+
+
+def _functions_snapshot_inner():
+    """Return ((ea, name, size), ...) for all functions; must run on the IDA thread."""
+    cached, generation = _cache_lookup("functions")
+    if cached is not None:
+        return cached, True
+    items = []
+    for ea in idautils.Functions():
+        f = ida_funcs.get_func(ea)
+        items.append((ea, ida_funcs.get_func_name(ea) or "", f.size() if f else 0))
+    snapshot = tuple(items)
+    _cache_store("functions", snapshot, generation)
+    return snapshot, False
+
+
+def _debugger_active_inner():
+    """Live process memory changes without IDB events; never serve cached string text then."""
+    try:
+        import ida_dbg
+        return bool(ida_dbg.is_debugger_on()) if hasattr(ida_dbg, "is_debugger_on") else False
+    except Exception:
+        return False
+
+
+def _strings_snapshot_inner(refresh=False):
+    """Return ((ea, length, text), ...) for IDA's string list; must run on the IDA thread."""
+    import ida_strlist
+    if refresh:
+        _bump_db_generation("strings_refresh")
+    else:
+        cached, _ = _cache_lookup("strings")
+        if cached is not None and not _debugger_active_inner():
+            return cached, True
+    with _scan_cache_lock:
+        generation = _db_generation
+    qty = ida_strlist.get_strlist_qty() if hasattr(ida_strlist, 'get_strlist_qty') else 0
+    if refresh or qty == 0:
+        ida_strlist.build_strlist()
+        qty = ida_strlist.get_strlist_qty()
+    sl = ida_strlist.string_info_t()
+    items = []
+    for i in range(qty):
+        if not ida_strlist.get_strlist_item(sl, i):
+            continue
+        raw = ida_bytes.get_strlit_contents(sl.ea, sl.length, getattr(sl, 'strtype', getattr(sl, 'type', 0)))
+        if raw is None:
+            continue
+        try:
+            text = raw.decode("utf-8", errors="replace")
+        except Exception:
+            text = str(raw)
+        items.append((sl.ea, sl.length, text))
+    snapshot = tuple(items)
+    _cache_store("strings", snapshot, generation)
+    return snapshot, False
+
+
+def get_cache_stats():
+    with _scan_cache_lock:
+        return {
+            "generation": _db_generation,
+            "entries": {key: len(value[1]) for key, value in _scan_cache.items()},
+            "hits": _scan_cache_stats["hits"],
+            "misses": _scan_cache_stats["misses"],
+            "invalidations": _scan_cache_stats["invalidations"],
+            "last_invalidation": _scan_cache_stats["last_invalidation"],
+        }
+
+
+def clear_cache_api():
+    _bump_db_generation("manual_clear")
+    return {"success": True, **get_cache_stats()}
+
+
+try:
+    import ida_idp as _ida_idp_mod
+    _IDBHooksBase = getattr(_ida_idp_mod, "IDB_Hooks", None)
+except Exception:
+    _IDBHooksBase = None
+
+if _IDBHooksBase is not None:
+    class Ph4ntomIDBHooks(_IDBHooksBase):
+        """Invalidate cached function/string scans on GUI, script or analysis edits."""
+
+        def _bump(self, reason):
+            try:
+                _bump_db_generation(reason)
+            except Exception:
+                pass
+            return 0
+
+        def renamed(self, *args):
+            return self._bump("renamed")
+
+        def func_added(self, *args):
+            return self._bump("func_added")
+
+        def deleting_func(self, *args):
+            return self._bump("func_deleted")
+
+        def func_deleted(self, *args):
+            return self._bump("func_deleted")
+
+        def set_func_start(self, *args):
+            return self._bump("func_bounds")
+
+        def set_func_end(self, *args):
+            return self._bump("func_bounds")
+
+        def segm_added(self, *args):
+            return self._bump("segm_added")
+
+        def deleting_segm(self, *args):
+            return self._bump("segm_deleted")
+
+        def segm_deleted(self, *args):
+            return self._bump("segm_deleted")
+
+        def segm_start_changed(self, *args):
+            return self._bump("segm_bounds")
+
+        def segm_end_changed(self, *args):
+            return self._bump("segm_bounds")
+
+        def segm_moved(self, *args):
+            return self._bump("segm_moved")
+
+        def byte_patched(self, *args):
+            return self._bump("byte_patched")
+
+        def closebase(self, *args):
+            return self._bump("closebase")
+
+        def allsegs_moved(self, *args):
+            return self._bump("rebased")
+
+        def func_tail_appended(self, *args):
+            return self._bump("func_tail")
+
+        def func_tail_deleted(self, *args):
+            return self._bump("func_tail")
+
+        def func_updated(self, *args):
+            return self._bump("func_updated")
+
+    try:
+        idb_hooks = Ph4ntomIDBHooks()
+    except Exception:
+        idb_hooks = None
+else:
+    idb_hooks = None
+
+
+# ── Struct field cross-references (IDA 9.x member tids) ──────────────────────
+
+def _xref_access_kind(xtype):
+    return {1: "offset", 2: "write", 3: "read", 0: "unknown"}.get(xtype, "code" if xtype >= 16 else "data")
+
+
+def _text_arg(value, name, max_len=1024):
+    if not isinstance(value, str) or not value.strip() or len(value) > max_len or "\x00" in value:
+        raise ValueError(f"{name} must be a non-empty string of at most {max_len} characters")
+    return value.strip()
+
+
+def get_struct_field_xrefs(struct_name, field_name, limit=200, offset=0):
+    """List xrefs to one struct/union member via its IDA 9.x type id (udm tid)."""
+    struct_name = _text_arg(struct_name, "struct_name")
+    field_name = _text_arg(field_name, "field_name")
+    limit = bounded_int(limit, "limit", 1, 1000)
+    offset = bounded_int(offset, "offset", 0, 2 ** 31 - 1)
+    max_scan = 200000
+
+    def _inner():
+        til = ida_typeinf.get_idati()
+        tif = ida_typeinf.tinfo_t()
+        if not tif.get_named_type(til, struct_name) or not (tif.is_struct() or tif.is_union()):
+            return {"error": f"Structure not found: {struct_name}"}
+        udm = ida_typeinf.udm_t()
+        if re.fullmatch(r"0[xX][0-9a-fA-F]{1,8}|\d{1,10}", field_name):
+            byte_offset = int(field_name, 16) if field_name.lower().startswith("0x") else int(field_name, 10)
+            if byte_offset >= 2 ** 32:
+                return {"error": "Field offset is out of range"}
+            udm.offset = byte_offset * 8
+            idx = tif.find_udm(udm, ida_typeinf.STRMEM_OFFSET)
+        else:
+            udm.name = field_name
+            idx = tif.find_udm(udm, ida_typeinf.STRMEM_NAME)
+        if idx is None or idx < 0:
+            names = []
+            details = ida_typeinf.udt_type_data_t()
+            if tif.get_udt_details(details):
+                names = [member.name for member in details][:64]
+            return {"error": f"Field '{field_name}' not found in {struct_name}", "fields": names}
+        tid = tif.get_udm_tid(idx)
+        if tid is None or tid == ida_idaapi.BADADDR:
+            return {"error": "IDA did not assign a type id to this member; re-create the type in Local Types"}
+        refs, total, scanned, scan_truncated = [], 0, 0, False
+
+        def _emit(frm, xtype, pending=False):
+            func = ida_funcs.get_func(frm)
+            flags = ida_bytes.get_flags(frm)
+            entry = {
+                "ea": hex(frm),
+                "module_rva": _format_module_rva_inner(frm),
+                "func": ida_funcs.get_func_name(func.start_ea) if func else None,
+                "func_ea": hex(func.start_ea) if func else None,
+                "type": _xref_type_str(xtype),
+                "access": _xref_access_kind(xtype),
+                "is_code": bool(ida_bytes.is_code(flags)),
+                "disasm": ida_lines.tag_remove(idc.generate_disasm_line(frm, 0) or ""),
+            }
+            if pending:
+                entry["pending_reanalysis"] = True
+            return entry
+
+        for xref in idautils.XrefsTo(tid):
+            scanned += 1
+            if scanned > max_scan:
+                scan_truncated = True
+                break
+            if total >= offset and len(refs) < limit:
+                refs.append(_emit(xref.frm, xref.type))
+            total += 1
+        pending = 0
+        if total == 0 and not scan_truncated:
+            # A struct offset applied moments ago references the struct id until
+            # auto-analysis re-creates the operand xref against the member tid.
+            try:
+                import ida_ua
+                member_offset = udm.offset // 8
+                for xref in idautils.XrefsTo(tif.get_tid()):
+                    scanned += 1
+                    if scanned > max_scan:
+                        scan_truncated = True
+                        break
+                    insn = ida_ua.insn_t()
+                    if not ida_ua.decode_insn(insn, xref.frm):
+                        continue
+                    if any(op.type in (ida_ua.o_displ, ida_ua.o_phrase, ida_ua.o_mem) and op.addr == member_offset
+                           for op in list(insn.ops)[:8] if op.type):
+                        if total >= offset and len(refs) < limit:
+                            refs.append(_emit(xref.frm, xref.type, pending=True))
+                        total += 1
+                        pending += 1
+            except Exception:
+                pass
+        return {
+            "struct": tif.get_type_name() or struct_name,
+            "field": udm.name,
+            "field_offset": hex(udm.offset // 8),
+            "field_size": udm.size // 8,
+            "field_type": str(udm.type),
+            "tid": hex(tid),
+            "xrefs": refs,
+            "offset": offset,
+            "limit": limit,
+            "returned": len(refs),
+            "total": total,
+            "pending_reanalysis": pending,
+            "has_more": (offset + len(refs)) < total or scan_truncated,
+            "scan_truncated": scan_truncated,
+        }
+    return safe_read(_inner)
+
+
+# ── Assembler-backed patching ────────────────────────────────────────────────
+
+_MAX_ASM_LINES = 64
+
+
+def _split_asm_lines(assembly):
+    if isinstance(assembly, list):
+        raw_lines = assembly
+    elif isinstance(assembly, str):
+        raw_lines = re.split(r"[;\n]", assembly)
+    else:
+        raise ValueError("assembly must be a string or a list of strings")
+    lines = []
+    for line in raw_lines:
+        if not isinstance(line, str) or "\x00" in line or len(line) > 256:
+            raise ValueError("Each assembly line must be a string of at most 256 characters")
+        if line.strip():
+            lines.append(" ".join(line.split()))
+    if not 1 <= len(lines) <= _MAX_ASM_LINES:
+        raise ValueError(f"Provide 1 to {_MAX_ASM_LINES} assembly instructions")
+    return lines
+
+
+def _ida_hex_literals(line):
+    """Rewrite C-style 0x literals into IDA assembler syntax (0x10 -> 10h, 0xAB -> 0ABh)."""
+    def _fix(match):
+        digits = match.group(1)
+        return ("0" + digits if digits[0].isalpha() else digits) + "h"
+    return re.sub(r"(?<![\w$])0[xX]([0-9a-fA-F]+)\b", _fix, line)
+
+
+def _keystone_assemble_inner(ea, line):
+    """Optional fallback when IDA's processor module has no assembler or rejects the syntax."""
+    try:
+        import keystone
+    except ImportError:
+        return None
+    try:
+        import ida_ida
+        proc = (ida_ida.inf_get_procname() or "").lower()
+        is_64 = bool(ida_ida.inf_is_64bit())
+        big_endian = bool(ida_ida.inf_is_be()) if hasattr(ida_ida, "inf_is_be") else False
+        endian = keystone.KS_MODE_BIG_ENDIAN if big_endian else keystone.KS_MODE_LITTLE_ENDIAN
+        if proc in ("metapc", "pc", "8086", "80386p", "80386r", "80486p", "80586p", "80686p", "p2", "p3", "p4"):
+            seg = ida_segment.getseg(ea)
+            bitness = getattr(seg, "bitness", 2 if is_64 else 1) if seg is not None else (2 if is_64 else 1)
+            arch, mode = keystone.KS_ARCH_X86, {0: keystone.KS_MODE_16, 1: keystone.KS_MODE_32}.get(bitness, keystone.KS_MODE_64)
+        elif proc.startswith("arm"):
+            if is_64:
+                arch, mode = keystone.KS_ARCH_ARM64, keystone.KS_MODE_LITTLE_ENDIAN
+            else:
+                thumb = idc.get_sreg(ea, "T") == 1 if hasattr(idc, "get_sreg") else False
+                arch, mode = keystone.KS_ARCH_ARM, (keystone.KS_MODE_THUMB if thumb else keystone.KS_MODE_ARM) | endian
+        elif proc.startswith("mips"):
+            arch, mode = keystone.KS_ARCH_MIPS, (keystone.KS_MODE_MIPS64 if is_64 else keystone.KS_MODE_MIPS32) | endian
+        elif proc.startswith("ppc"):
+            arch, mode = keystone.KS_ARCH_PPC, (keystone.KS_MODE_PPC64 if is_64 else keystone.KS_MODE_PPC32) | keystone.KS_MODE_BIG_ENDIAN
+        else:
+            return None
+        encoding, _ = keystone.Ks(arch, mode).asm(line, ea)
+        return bytes(encoding) if encoding else None
+    except Exception:
+        return None
+
+
+def _assemble_inner(ea, lines):
+    """Assemble sequential instructions starting at ea; returns (bytes, engines)."""
+    out = bytearray()
+    engines = []
+    cursor = ea
+    for line in lines:
+        buf, error = None, None
+        try:
+            ok, res = idautils.Assemble(cursor, _ida_hex_literals(line))
+            if ok and isinstance(res, (bytes, bytearray)) and res:
+                buf = bytes(res)
+                engines.append("ida")
+            else:
+                error = res
+        except Exception as exc:
+            error = str(exc)
+        if buf is None:
+            buf = _keystone_assemble_inner(cursor, line)
+            if buf:
+                engines.append("keystone")
+        if not buf:
+            hint = "" if _keystone_available() else " (install keystone-engine for extended syntax and non-x86 targets)"
+            raise ValueError(f"Cannot assemble '{line}' at {hex(cursor)}: {error or 'assembler rejected the line'}{hint}")
+        out += buf
+        cursor += len(buf)
+    return bytes(out), engines
+
+
+def _keystone_available():
+    try:
+        import keystone  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _covered_span_inner(ea, length):
+    """Smallest span of whole items starting at ea that covers `length` bytes."""
+    cursor, end, steps = ea, ea + length, 0
+    while cursor < end:
+        size = ida_bytes.get_item_size(cursor) if hasattr(ida_bytes, "get_item_size") else 1
+        cursor += max(1, size or 1)
+        steps += 1
+        if steps > 4096:
+            raise ValueError("Patch span is too large")
+    return cursor - ea
+
+
+def _nop_fill_inner(ea, length):
+    nop, _ = _assemble_inner(ea, ["nop"])
+    if not nop or length % len(nop):
+        raise ValueError(f"Cannot pad {length} byte(s) with {len(nop or b'')}-byte NOP instructions")
+    return nop * (length // len(nop))
+
+
+def _disasm_span_inner(ea, length, limit=64):
+    lines, cursor, end = [], ea, ea + length
+    while cursor < end and len(lines) < limit:
+        lines.append({"ea": hex(cursor), "text": ida_lines.tag_remove(idc.generate_disasm_line(cursor, 0) or "")})
+        cursor += max(1, ida_bytes.get_item_size(cursor) or 1)
+    return lines
+
+
+def _create_undo_point_inner(action, ea):
+    try:
+        import ida_undo
+        ida_undo.create_undo_point(f"ph4ntom.{action}", f"ph4ntom: {action} @ {hex(ea)}")
+    except Exception:
+        pass
+
+
+def _redecode_patch_inner(ea, length):
+    """Re-create instructions over a patched code range without dropping the owning function."""
+    func = ida_funcs.get_func(ea)
+    func_start = func.start_ea if func else None
+    flags = getattr(ida_bytes, "DELIT_NOTRUNC", 0x4) | getattr(ida_bytes, "DELIT_KEEPFUNC", 0x20)
+    ida_bytes.del_items(ea, flags, length)
+    cursor = ea
+    while cursor < ea + length:
+        size = idc.create_insn(cursor)
+        if not size:
+            break
+        cursor += size
+    preserved = True
+    if func_start is not None:
+        current = ida_funcs.get_func(func_start)
+        if current is None:
+            preserved = bool(ida_funcs.add_func(func_start))
+        elif hasattr(ida_funcs, "reanalyze_function"):
+            ida_funcs.reanalyze_function(current)
+    ida_auto.plan_range(ea, ea + length)
+    return preserved
+
+
+def _plan_patch_inner(ea, lines, nop_pad):
+    if ea == ida_idaapi.BADADDR or not ida_bytes.is_mapped(ea):
+        raise ValueError("Address is not mapped")
+    if hasattr(ida_bytes, "get_item_head") and ida_bytes.get_item_head(ea) != ea:
+        raise ValueError(f"{hex(ea)} is inside an existing item; patch at an instruction/item start")
+    assembled, engines = _assemble_inner(ea, lines)
+    span = _covered_span_inner(ea, len(assembled))
+    pad = _nop_fill_inner(ea + len(assembled), span - len(assembled)) if nop_pad and span > len(assembled) else b""
+    final = assembled + pad
+    seg = ida_segment.getseg(ea)
+    if seg is None or ea + len(final) > seg.end_ea:
+        raise ValueError("Patch would cross the end of the segment")
+    old = ida_bytes.get_bytes(ea, max(span, len(final)))
+    if old is None:
+        raise ValueError("Patch range must contain initialized bytes")
+    return assembled, engines, span, pad, final, old
+
+
+def patch_asm_api(ea, assembly, nop_pad=False, dry_run=False):
+    """Assemble instructions at ea and patch them in, with length checks and optional NOP padding."""
+    if type(nop_pad) is not bool or type(dry_run) is not bool:
+        raise ValueError("nop_pad and dry_run must be booleans")
+    lines = _split_asm_lines(assembly)
+
+    def _inner():
+        assembled, engines, span, pad, final, old = _plan_patch_inner(ea, lines, nop_pad)
+        was_code = bool(ida_bytes.is_code(ida_bytes.get_flags(ea)))
+        leftover = span - len(final)
+        result = {
+            "ea": hex(ea),
+            "module_rva": _format_module_rva_inner(ea),
+            "assembly": lines,
+            "engine": sorted(set(engines)),
+            "assembled_size": len(assembled),
+            "size": len(final),
+            "overwritten_span": span,
+            "nop_padding": len(pad),
+            "leftover_partial_bytes": leftover,
+            "old_bytes": old[:len(final)].hex(),
+            "new_bytes": final.hex(),
+            "old_disasm": _disasm_span_inner(ea, span),
+            "dry_run": dry_run,
+        }
+        if leftover > 0:
+            result["warning"] = (f"The patch ends inside an existing instruction; {leftover} trailing byte(s) "
+                                 "of it remain. Pass nop_pad=true to fill them with NOPs.")
+        if dry_run:
+            result["success"] = True
+            return result
+        _create_undo_point_inner("patch_asm", ea)
+        ida_bytes.patch_bytes(ea, final)
+        verified = ida_bytes.get_bytes(ea, len(final)) == final
+        if was_code:
+            result["function_preserved"] = _redecode_patch_inner(ea, max(span, len(final)))
+        result["new_disasm"] = _disasm_span_inner(ea, len(final))
+        result["success"] = bool(verified)
+        if not verified:
+            result["error"] = "Readback differs from the assembled bytes"
+        return result
+    return (safe_read if dry_run else safe_write)(_inner)
+
+
+def _prepare_batch_patch_inner(item):
+    """Validate a batch patch op on the IDA thread; returns the exact bytes to write (hex)."""
+    ea = item["ea"]
+    if item["op"] == "patch-bytes":
+        try:
+            data = bytes.fromhex(item["bytes"])
+        except ValueError as exc:
+            raise ValueError("bytes must be hexadecimal") from exc
+        bounded_int(len(data), "patch size", 1, MAX_TRANSFER)
+        if ida_bytes.get_bytes(ea, len(data)) is None:
+            raise ValueError("Patch range must contain initialized bytes")
+        return data.hex()
+    nop_pad = item.get("nop_pad", False)
+    if type(nop_pad) is not bool:
+        raise ValueError("nop_pad must be boolean")
+    _, _, _, _, final, _ = _plan_patch_inner(ea, _split_asm_lines(item["assembly"]), nop_pad)
+    return final.hex()
+
+
+def _apply_batch_patch_inner(item):
+    data = bytes.fromhex(item["new_bytes"])
+    was_code = bool(ida_bytes.is_code(ida_bytes.get_flags(item["ea"])))
+    _create_undo_point_inner(item["op"].replace("-", "_"), item["ea"])
+    ida_bytes.patch_bytes(item["ea"], data)
+    ok = ida_bytes.get_bytes(item["ea"], len(data)) == data
+    if ok and was_code and item["op"] == "patch-asm":
+        _redecode_patch_inner(item["ea"], len(data))
+    return {"success": ok, "op": item["op"], "ea": hex(item["ea"]), "size": len(data), "new_bytes": data.hex()}
+
+
+# ── Instruction sequence search ──────────────────────────────────────────────
+
+def _normalize_insn_text(text):
+    text = " ".join(str(text).split()).lower()
+    return re.sub(r"\s*,\s*", ", ", text)
+
+
+_MAX_GLOB_ELEMENT = 256
+_MAX_GLOB_STARS = 8
+_NESTED_QUANTIFIER = re.compile(r"\((?:[^()\\]|\\.)*[*+}](?:[^()\\]|\\.)*\)\s*(?:[*+?]|\{\d)")
+_MAX_INSN_TEXT = 512
+
+
+def _glob_fullmatch(pattern, text):
+    """Linear-time '*' / '?' wildcard match (no regex backtracking)."""
+    p = t = 0
+    star = -1
+    mark = 0
+    plen, tlen = len(pattern), len(text)
+    while t < tlen:
+        if p < plen and (pattern[p] == "?" or pattern[p] == text[t]):
+            p += 1
+            t += 1
+        elif p < plen and pattern[p] == "*":
+            star, mark = p, t
+            p += 1
+        elif star != -1:
+            p = star + 1
+            mark += 1
+            t = mark
+        else:
+            return False
+    while p < plen and pattern[p] == "*":
+        p += 1
+    return p == plen
+
+
+def _compile_insn_matchers(pattern, regex):
+    if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > 2048 or "\x00" in pattern:
+        raise ValueError("pattern must be a non-empty string of at most 2048 characters")
+    elements = [part.strip() for part in re.split(r"[;\n]", pattern) if part.strip()]
+    if not 1 <= len(elements) <= 16:
+        raise ValueError("pattern must contain 1 to 16 instruction elements separated by ';'")
+    matchers = []
+    for element in elements:
+        if len(element) > _MAX_GLOB_ELEMENT:
+            raise ValueError(f"Each pattern element must be at most {_MAX_GLOB_ELEMENT} characters")
+        if regex:
+            if _NESTED_QUANTIFIER.search(element):
+                raise ValueError(f"Nested quantifiers are not allowed in '{element}' (catastrophic backtracking)")
+            try:
+                compiled = re.compile(element, re.IGNORECASE)
+            except re.error as exc:
+                raise ValueError(f"Invalid regular expression '{element}': {exc}") from exc
+            matchers.append(lambda text, c=compiled: bool(c.search(text)))
+        else:
+            norm = re.sub(r"\*+", "*", _normalize_insn_text(element))
+            if norm.count("*") > _MAX_GLOB_STARS:
+                raise ValueError(f"At most {_MAX_GLOB_STARS} '*' wildcards per element")
+            matchers.append(lambda text, g=norm: _glob_fullmatch(g, text))
+    return elements, matchers
+
+
+def _insn_text_inner(ea):
+    mnem = (idc.print_insn_mnem(ea) or "").strip()
+    ops = []
+    for n in range(8):
+        operand = idc.print_operand(ea, n)
+        if not operand:
+            break
+        ops.append(ida_lines.tag_remove(operand))
+    return _normalize_insn_text(mnem + (" " + ", ".join(ops) if ops else ""))[:_MAX_INSN_TEXT]
+
+
+def _insn_candidates(text):
+    # x86 IDA prints near returns as "retn"; let "ret" patterns match them.
+    if text.startswith("retn"):
+        return (text, "ret" + text[4:])
+    return (text,)
+
+
+def search_instructions(pattern, start_ea=None, end_ea=None, limit=200, offset=0, regex=False, time_budget=10.0):
+    """Paginated scan of code heads for a ';'-separated sequence of instruction globs or regexes.
+
+    The IDA thread only collects (ea, text) pairs in 150 ms slices; matching runs on
+    the HTTP thread so a slow user pattern can never stall IDA's main thread.
+    """
+    if type(regex) is not bool:
+        raise ValueError("regex must be a boolean")
+    elements, matchers = _compile_insn_matchers(pattern, regex)
+    limit = bounded_int(limit, "limit", 1, 1000)
+    offset = bounded_int(offset, "offset", 0, 1000000)
+    try:
+        budget = float(time_budget)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("time_budget must be a number") from exc
+    if not 0.5 <= budget <= 60.0:
+        raise ValueError("time_budget must be between 0.5 and 60 seconds")
+    window_size = len(matchers)
+    state = {"ranges": None, "range_index": 0, "cursor": None, "scanned": 0, "done": False}
+    window = collections.deque(maxlen=window_size)
+    raw_matches = []
+    total = 0
+    has_more = False
+    slice_seconds = 0.15
+
+    def _build_ranges():
+        ranges = []
+        seg = ida_segment.get_first_seg()
+        while seg is not None:
+            is_code = bool(seg.perm & ida_segment.SEGPERM_EXEC) or seg.type == getattr(ida_segment, "SEG_CODE", 2)
+            if is_code:
+                lo = max(seg.start_ea, start_ea) if start_ea is not None else seg.start_ea
+                hi = min(seg.end_ea, end_ea) if end_ea is not None else seg.end_ea
+                if lo < hi:
+                    ranges.append((lo, hi))
+            seg = ida_segment.get_next_seg(seg.start_ea)
+        return ranges
+
+    def _chunk():
+        """Collect up to one slice of heads: [(ea, text|None, size)] with None marking a break."""
+        out = []
+        if state["ranges"] is None:
+            state["ranges"] = _build_ranges()
+        slice_end = _time.monotonic() + slice_seconds
+        while state["range_index"] < len(state["ranges"]):
+            lo, hi = state["ranges"][state["range_index"]]
+            cur = state["cursor"]
+            if cur is None or cur < lo:
+                cur = lo
+                if not ida_bytes.is_head(ida_bytes.get_flags(cur)):
+                    cur = idc.next_head(cur, hi)
+            while cur != ida_idaapi.BADADDR and cur < hi:
+                state["scanned"] += 1
+                if ida_bytes.is_code(ida_bytes.get_flags(cur)):
+                    out.append((cur, _insn_text_inner(cur), max(1, ida_bytes.get_item_size(cur))))
+                else:
+                    out.append((cur, None, 0))
+                cur = idc.next_head(cur, hi)
+                if _time.monotonic() >= slice_end:
+                    state["cursor"] = cur if cur != ida_idaapi.BADADDR else hi
+                    return out
+            out.append((hi, None, 0))  # segment boundary breaks sequences
+            state["range_index"] += 1
+            state["cursor"] = None
+        state["done"] = True
+        return out
+
+    deadline = _time.monotonic() + budget
+    stop = False
+    while not stop and not state["done"] and _time.monotonic() < deadline:
+        for ea, text, size in safe_read(_chunk):
+            if text is None:
+                window.clear()
+                continue
+            window.append((ea, text, size))
+            if len(window) == window_size and all(
+                any(matcher(cand) for cand in _insn_candidates(entry[1]))
+                for matcher, entry in zip(matchers, window)
+            ):
+                if total >= offset:
+                    if len(raw_matches) >= limit:
+                        has_more = True
+                        stop = True
+                        break
+                    raw_matches.append(list(window))
+                total += 1
+            if _time.monotonic() >= deadline:
+                break
+    timed_out = not stop and not state["done"]
+    resume = None
+    if timed_out:
+        # Resume at the start of the partial window so straddling sequences are not lost.
+        resume = window[0][0] if window else state["cursor"]
+
+    def _enrich():
+        result = []
+        for entries in raw_matches:
+            first, last = entries[0], entries[-1]
+            func = ida_funcs.get_func(first[0])
+            result.append({
+                "ea": hex(first[0]),
+                "module_rva": _format_module_rva_inner(first[0]),
+                "end_ea": hex(last[0] + last[2]),
+                "func": ida_funcs.get_func_name(func.start_ea) if func else None,
+                "func_ea": hex(func.start_ea) if func else None,
+                "instructions": [{"ea": hex(e), "text": t} for e, t, _ in entries],
+            })
+        return result
+
+    matches = safe_read(_enrich) if raw_matches else []
+    return {
+        "pattern": elements,
+        "regex": regex,
+        "matches": matches,
+        "offset": offset,
+        "limit": limit,
+        "returned": len(matches),
+        "matched_so_far": total,
+        "has_more": has_more or timed_out,
+        "scanned_heads": state["scanned"],
+        "timed_out": timed_out,
+        "resume_start_ea": hex(resume) if resume not in (None, ida_idaapi.BADADDR) else None,
+        "resume_note": "Pass resume_start_ea as start_ea with offset=0 to continue." if timed_out else None,
+    }
+
+
+# ── Batch-first read queries ─────────────────────────────────────────────────
+
+def _bq_bool(op, key, default=False):
+    value = op.get(key, default)
+    if type(value) is not bool:
+        raise ValueError(f"{key} must be a boolean")
+    return value
+
+
+def _bq_opt_ea(op, key):
+    raw = op.get(key)
+    return parse_ea(raw) if raw not in (None, "") else None
+
+
+def _bq_opt_str(op, key):
+    raw = op.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or len(raw) > 1024:
+        raise ValueError(f"{key} must be a string")
+    return raw
+
+
+_BATCH_QUERY_OPS = {
+    "decompile": (("ea",), lambda ea, op: get_pseudocode(ea)),
+    "get_disassembly": (("ea", "end_ea", "count"), lambda ea, op: get_disasm(
+        ea, end_ea=_bq_opt_ea(op, "end_ea"),
+        count=bounded_int(op["count"], "count", 1, 5000) if op.get("count") is not None else None)),
+    "get_xrefs_to": (("ea", "exact", "filter", "xref_type"), lambda ea, op: get_xrefs_to(
+        ea, exact=_bq_bool(op, "exact"), filter_str=_bq_opt_str(op, "filter"), xref_type=_bq_opt_str(op, "xref_type"))),
+    "get_xrefs_from": (("ea", "filter", "xref_type"), lambda ea, op: get_xrefs_from(
+        ea, filter_str=_bq_opt_str(op, "filter"), xref_type=_bq_opt_str(op, "xref_type"))),
+    "get_callers": (("ea",), lambda ea, op: get_callers(ea)),
+    "get_callees": (("ea",), lambda ea, op: get_callees(ea)),
+    "get_basic_blocks": (("ea",), lambda ea, op: get_basic_blocks(ea)),
+    "analyze_function_context": (("ea",), lambda ea, op: get_analyze_context(ea)),
+    "get_function_details": (("ea",), lambda ea, op: get_func_details(ea)),
+    "get_strings_used": (("ea",), lambda ea, op: get_strings_used(ea)),
+    "get_instruction": (("ea",), lambda ea, op: get_instruction(ea)),
+    "read_bytes": (("ea", "size"), lambda ea, op: read_bytes(ea, bounded_int(op.get("size", 16), "size", 1, 4096))),
+}
+_BATCH_QUERY_ALIASES = {
+    "pseudocode": "decompile", "disasm": "get_disassembly", "disassembly": "get_disassembly",
+    "xrefs_to": "get_xrefs_to", "xrefs-to": "get_xrefs_to", "xrefs_from": "get_xrefs_from",
+    "xrefs-from": "get_xrefs_from", "callers": "get_callers", "callees": "get_callees",
+    "basic_blocks": "get_basic_blocks", "basic-blocks": "get_basic_blocks", "context": "analyze_function_context",
+    "analyze_context": "analyze_function_context", "details": "get_function_details",
+    "strings_used": "get_strings_used", "insn": "get_instruction", "bytes": "read_bytes",
+}
+MAX_BATCH_QUERY_OPS = 64
+
+
+def batch_query(operations, max_response_bytes=262144):
+    """Run up to 64 read operations in one request with a hard response-size budget."""
+    if not isinstance(operations, list) or not 1 <= len(operations) <= MAX_BATCH_QUERY_OPS:
+        raise ValueError(f"operations must be a list of 1 to {MAX_BATCH_QUERY_OPS} objects")
+    budget = bounded_int(max_response_bytes, "max_response_bytes", 4096, 4 * 1024 * 1024)
+    used, truncated, results = 0, False, []
+    for index, op in enumerate(operations):
+        name = op.get("op") if isinstance(op, dict) else None
+        canonical = _BATCH_QUERY_ALIASES.get(name, name) if isinstance(name, str) else None
+        entry = {"index": index, "op": canonical or name, "ea": op.get("ea") if isinstance(op, dict) else None,
+                 "ok": False, "data": None, "error": None}
+        if used >= budget:
+            entry["error"] = "skipped: response budget exhausted"
+            entry["skipped"] = True
+            truncated = True
+            results.append(entry)
+            continue
+        try:
+            if not isinstance(op, dict):
+                raise ValueError("Each operation must be an object")
+            if canonical not in _BATCH_QUERY_OPS:
+                raise ValueError(f"Unsupported op '{name}'. Supported: {', '.join(sorted(_BATCH_QUERY_OPS))}")
+            allowed, handler = _BATCH_QUERY_OPS[canonical]
+            unexpected = set(op) - set(allowed) - {"op"}
+            if unexpected:
+                raise ValueError(f"Unexpected fields for {canonical}: {', '.join(sorted(unexpected))}")
+            if op.get("ea") in (None, ""):
+                raise ValueError("ea is required")
+            data = handler(parse_ea(op["ea"]), op)
+            if isinstance(data, dict) and data.get("error"):
+                entry["error"] = str(data["error"])
+            else:
+                entry["ok"], entry["data"] = True, data
+        except (ValueError, TypeError, KeyError, PermissionError) as exc:
+            entry["error"] = str(exc)
+        except Exception as exc:
+            entry["error"] = f"Internal error ({type(exc).__name__})"
+        size = len(json.dumps(entry, ensure_ascii=False, default=str))
+        if used + size > budget:
+            entry.update(ok=False, data=None, truncated=True,
+                         error=f"response budget exceeded ({size} bytes); query this op alone or raise max_response_bytes")
+            truncated = True
+            size = len(json.dumps(entry, ensure_ascii=False, default=str))
+        used += size
+        results.append(entry)
+    ok_count = sum(1 for entry in results if entry["ok"])
+    return {
+        "results": results,
+        "count": len(results),
+        "ok_count": ok_count,
+        "error_count": len(results) - ok_count,
+        "truncated": truncated,
+        "response_bytes": used,
+        "max_response_bytes": budget,
+    }
+
+
 # --- Micro Router ---
 import queue
 _event_subscribers = set()
@@ -4497,7 +5562,14 @@ def route_macro_analyze_context(self, match, params):
 
 class Ph4ntomUIHooks(ida_kernwin.UI_Hooks):
     def screen_ea_changed(self, ea, prev_ea):
+        _touch_activity()  # a human working in a supervised GUI keeps it alive
         _publish_event({"event": "cursor_changed", "ea": hex(ea), "prev_ea": hex(prev_ea)})
+        return 0
+
+    def postprocess_action(self, name):
+        # GUI undo/redo may restore names or bytes without IDB events.
+        if name in ("Undo", "Redo"):
+            _bump_db_generation("undo_redo")
         return 0
 
     def database_inited(self, is_new_database, idc_script):
@@ -4763,6 +5835,9 @@ def route_do_get_14(self, match, params):
         'header_import_enabled': bool(ALLOWED_IMPORT_ROOTS),
         'export_roots_enabled': bool(ALLOWED_EXPORT_ROOTS),
         'read_only': READ_ONLY,
+        'managed_session': MANAGED_SESSION,
+        'headless': HEADLESS_SESSION,
+        'session_mode': SESSION_MODE,
     })
 
 @get_route(r'/api/struct/.*')
@@ -5084,6 +6159,77 @@ def route_do_get_39(self, match, params):
         except Exception:
             pass
         self.send_error_json('Failed to load API schema', 500)
+
+# ─── v7.0.0 Routes ───────────────────────────────────────────────────────────
+
+def _param(params, key, default=None):
+    return params.get(key, [default])[0]
+
+
+def _param_bool(params, key, default=False):
+    raw = params.get(key, [None])[0]
+    if raw is None:
+        return default
+    return raw.strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+@get_route(r'/api/struct-field-xrefs')
+def route_do_get_struct_field_xrefs(self, match, params):
+    self.send_json(get_struct_field_xrefs(
+        _param(params, 'struct', ''), _param(params, 'field', ''),
+        limit=_param(params, 'limit', '200'), offset=_param(params, 'offset', '0'),
+    ))
+
+
+@get_route(r'/api/search-insn')
+def route_do_get_search_insn(self, match, params):
+    start_raw = _param(params, 'start')
+    end_raw = _param(params, 'end')
+    self.send_json(search_instructions(
+        _param(params, 'pattern', ''),
+        start_ea=parse_ea(start_raw) if start_raw else None,
+        end_ea=parse_ea(end_raw) if end_raw else None,
+        limit=_param(params, 'limit', '200'),
+        offset=_param(params, 'offset', '0'),
+        regex=_param_bool(params, 'regex'),
+        time_budget=_param(params, 'budget', '10'),
+    ))
+
+
+@get_route(r'/api/cache')
+def route_do_get_cache(self, match, params):
+    self.send_json(get_cache_stats())
+
+
+@get_route(r'/api/session')
+def route_do_get_session(self, match, params):
+    self.send_json(session_info_api())
+
+
+@post_route(r'/api/patch-asm')
+def route_do_post_patch_asm(self, match, data):
+    if data.get('ea') in (None, ''):
+        raise ValueError("ea is required")
+    self.send_json(patch_asm_api(
+        parse_ea(data['ea']), data.get('assembly', ''),
+        nop_pad=data.get('nop_pad', False), dry_run=data.get('dry_run', False),
+    ))
+
+
+@post_route(r'/api/batch-query')
+def route_do_post_batch_query(self, match, data):
+    self.send_json(batch_query(data.get('operations'), max_response_bytes=data.get('max_response_bytes', 262144)))
+
+
+@post_route(r'/api/cache/clear')
+def route_do_post_cache_clear(self, match, data):
+    self.send_json(clear_cache_api())
+
+
+@post_route(r'/api/session/close')
+def route_do_post_session_close(self, match, data):
+    self.send_json(close_session_api(save=data.get('save', True)))
+
 
 @post_route(r'/api/batch')
 def route_do_post_0(self, match, data):
@@ -5660,13 +6806,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
         return True
 
     def _check_auth(self):
+        self._authenticated = False
         auth = self.headers.get_all('Authorization', [])
         if len(auth) > 1:
             self.send_error_json('Ambiguous Authorization header', 401)
             return False
         if not AUTH_ENABLED:
+            self._authenticated = True
             return True
-        if auth and secrets.compare_digest(auth[0], f'Bearer {self.server.auth_token}'):
+        expected = f'Bearer {self.server.auth_token}'.encode('ascii')
+        if auth and secrets.compare_digest(auth[0].encode('utf-8', 'surrogateescape'), expected):
+            self._authenticated = True
             return True
         if self.command == 'GET' and urlparse(self.path).path.rstrip('/') in ('/api/ping', '/api/schema'):
             return True
@@ -5729,12 +6879,27 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if any(len(values) != 1 for values in params.values()):
             self.send_error_json('Duplicate query parameter')
             return
-        self._dispatch(GET_ROUTES, parsed.path.rstrip('/'), params)
+        clean_path = parsed.path.rstrip('/')
+        # Only authenticated requests extend a managed session's idle TTL, and
+        # long-lived SSE subscribers count once but never pin it open forever.
+        tracked = self._authenticated and clean_path != '/api/events'
+        if tracked:
+            _note_request_begin()
+        elif self._authenticated:
+            _touch_activity()
+        try:
+            self._dispatch(GET_ROUTES, clean_path, params)
+        finally:
+            if tracked:
+                _note_request_end()
 
     _READ_ONLY_SAFE_POST_ROUTES = frozenset({
         '/api/decompile-batch',
         '/api/dbg/search-memory',
         '/api/dbg/evidence',
+        '/api/batch-query',
+        '/api/cache/clear',
+        '/api/session/close',
     })
 
     def do_POST(self):
@@ -5742,6 +6907,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         clean_path = urlparse(self.path).path.rstrip('/')
         if READ_ONLY and clean_path not in self._READ_ONLY_SAFE_POST_ROUTES:
+            self._drain_declared_body()
             self.send_error_json('Bridge is configured read-only', 403)
             return
         lengths = self.headers.get_all('Content-Length', [])
@@ -5758,6 +6924,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         content_types = self.headers.get_all('Content-Type', [])
         if len(content_types) != 1 or content_types[0].split(';', 1)[0].strip().lower() != 'application/json':
+            # Consume the (already size-bounded) body so Windows does not reset
+            # the connection before the client reads the 415 response.
+            try:
+                self.rfile.read(content_length)
+            except (OSError, ValueError):
+                pass
             self.send_error_json('Content-Type must be application/json', 415)
             return
         try:
@@ -5773,7 +6945,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except (TimeoutError, socket.timeout):
             self.send_error_json('Request body timed out', 408)
             return
-        self._dispatch(POST_ROUTES, urlparse(self.path).path.rstrip('/'), data)
+        _note_request_begin()
+        try:
+            self._dispatch(POST_ROUTES, clean_path, data)
+        finally:
+            _note_request_end()
+
+    def _drain_declared_body(self):
+        """Read a bounded declared body before an early error so Windows does not reset the socket."""
+        try:
+            lengths = self.headers.get_all('Content-Length', [])
+            if len(lengths) == 1 and not self.headers.get_all('Transfer-Encoding'):
+                length = int(lengths[0])
+                if 0 < length <= MAX_BODY_SIZE:
+                    self.rfile.read(length)
+        except (OSError, ValueError):
+            pass
 
 
 def _strict_object(pairs):
@@ -5804,7 +6991,7 @@ class BridgeHTTPServer(ThreadingHTTPServer):
         super().__init__(address, handler)
         try:
             self.auth_token = secrets.token_hex(32)
-            self.token_path = _write_secure_token(self.auth_token, port=address[1])
+            self.token_path = _write_secure_token(self.auth_token, port=self.server_port)
             AUTH_TOKEN, _token_path = self.auth_token, self.token_path
         except Exception:
             self.server_close()
@@ -5922,6 +7109,11 @@ def _register_instance(host, port, token_path):
             "version": BRIDGE_VERSION,
             "ida_version": IDA_VERSION,
             "started_at": round(_time.time(), 3),
+            "idb_path": info.get("idb_path"),
+            "managed": MANAGED_SESSION,
+            "headless": HEADLESS_SESSION,
+            "session_mode": SESSION_MODE,
+            "idle_timeout_sec": IDLE_TIMEOUT_SEC,
         }
         payload_bytes = json.dumps(entries, indent=2, ensure_ascii=False).encode("utf-8")
         _write_private_file_atomic(reg_path, payload_bytes)
@@ -5979,7 +7171,7 @@ def list_instances_api():
 
 
 def _hook_events():
-    global _hooks_active
+    global _hooks_active, _CACHE_DISABLED
     if _hooks_active:
         return
     ui_hooks.hook()
@@ -5989,6 +7181,13 @@ def _hook_events():
     except Exception:
         ui_hooks.unhook()
         raise
+    try:
+        if idb_hooks:
+            if idb_hooks.hook() is False:
+                raise RuntimeError("IDB_Hooks.hook() returned False")
+    except Exception:
+        # Without IDB events GUI edits cannot invalidate cached scans.
+        _CACHE_DISABLED = True
     _hooks_active = True
 
 
@@ -6001,6 +7200,11 @@ def _unhook_events():
     finally:
         if dbg_hooks:
             dbg_hooks.unhook()
+        try:
+            if idb_hooks:
+                idb_hooks.unhook()
+        except Exception:
+            pass
         _hooks_active = False
 
 def start_server(host=HOST, port=PORT):
@@ -6012,7 +7216,7 @@ def start_server(host=HOST, port=PORT):
 
     env_port = os.environ.get("IDA_BRIDGE_PORT")
     if env_port:
-        candidate_ports = [int(env_port)]
+        candidate_ports = [bounded_int(env_port.strip(), 'IDA_BRIDGE_PORT', 1, 65535)]
     elif port == PORT:
         candidate_ports = list(range(PORT, PORT + 20))
     else:
@@ -6042,6 +7246,8 @@ def start_server(host=HOST, port=PORT):
         _server = server
         _thread = thread
         _register_instance(host, port, _token_path)
+        _bump_db_generation("server_start")  # edits made while stopped had no hooks
+        _start_idle_watchdog()
     except Exception:
         try:
             if thread.is_alive():
@@ -6074,6 +7280,7 @@ def stop_server():
     thread = _thread
     _server = None
     _thread = None
+    _bump_db_generation("server_stop")  # hooks go away; drop snapshots now
 
     if server is not None:
         _unregister_instance(server.server_port)

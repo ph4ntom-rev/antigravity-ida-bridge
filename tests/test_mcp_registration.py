@@ -12,7 +12,7 @@ def test_mcp_registers_expected_tools_and_resources():
     resources = asyncio.run(mcp.list_resources())
     names = {tool.name for tool in tools}
 
-    assert len(tools) == 131
+    assert len(tools) == 138
     assert len(resources) == 2
     assert {
         "ping",

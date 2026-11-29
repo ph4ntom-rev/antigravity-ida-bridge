@@ -1,7 +1,7 @@
 """
 ph4ntom IDA Bridge — MCP Server
 ====================================
-Model Context Protocol server that exposes 131 IDA Pro 9.5+ tools
+Model Context Protocol server that exposes 138 IDA Pro 9.5+ tools
 to any MCP-compatible AI client (Claude Desktop, Cursor, Cline, Antigravity, etc.)
 
 Uses the shared BridgeClient for thread-safety, connection pooling,
@@ -11,12 +11,15 @@ bearer token authentication, and robust exponential backoff.
 import json
 import os
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Union
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from core import headless as _headless
 from core.client import BridgeClient
+from core.int_convert import convert_values
 
+__version__ = "7.0.0"
 client = BridgeClient()
 
 def _get(path: str, **params) -> dict:
@@ -57,7 +60,7 @@ def _component(value: object) -> str:
 
 # ─── MCP Server ──────────────────────────────────────────────────────────────
 
-mcp = FastMCP("ph4ntom IDA Bridge")
+mcp = FastMCP("ph4ntom IDA Bridge", version=__version__)
 
 # ─── Resources ───────────────────────────────────────────────────────────────
 
@@ -1521,6 +1524,180 @@ def set_segment_attrs(
 def analyze_function_context(ea: str) -> str:
     """Fetch complete combined analysis context for a function in one call (pseudocode, local vars, callers, callees, strings, xrefs, basic blocks)."""
     return json.dumps(_get("/api/macro/analyze_context", ea=ea), indent=2)
+
+# ─── v7.0.0: Managed Headless Sessions ───────────────────────────────────────
+
+def _headless_call(function, *args, **kwargs) -> dict:
+    try:
+        result = function(*args, **kwargs)
+    except _headless.HeadlessError as exc:
+        raise ToolError(json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False))
+    if not result.get("success"):
+        raise ToolError(json.dumps(result, ensure_ascii=False))
+    return result
+
+
+@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+def open_headless_session(
+    binary_path: str,
+    mode: str = "prefer_headless",
+    auto_wait_analysis: bool = True,
+    idle_timeout_sec: Optional[int] = None,
+) -> str:
+    """Open a binary in a background IDA session (no GUI window) and make it the active bridge target.
+
+    Reuses a live GUI/headless session that already has this binary or its IDB open. Otherwise starts an
+    idalib worker (IDA as a library), falling back to TVHEADLESS idat, on a free port in 13370..13389.
+    Each session writes its own 256-bit token to an owner-only token file and binds 127.0.0.1 only.
+    Managed sessions close themselves after idle_timeout_sec without authenticated requests and save
+    the database on the way out. Headless workers finish auto-analysis before they start serving.
+
+    Args:
+        binary_path: Absolute or ~-relative path to the binary or an existing .i64/.idb
+        mode: 'prefer_headless' (idalib -> idat -> GUI), 'prefer_gui', or force 'idalib' / 'idat' / 'gui'
+        auto_wait_analysis: Block until IDA's auto-analysis queue is empty before returning
+        idle_timeout_sec: Idle TTL in seconds (0..604800; default 3600 headless, 0 for a supervised GUI)
+    """
+    result = _headless_call(_headless.open_session, binary_path, mode=mode, auto_wait_analysis=auto_wait_analysis,
+                            idle_timeout_sec=idle_timeout_sec)
+    port = result.get("port") or (result.get("instance") or {}).get("port")
+    if port:
+        selected = client.select_instance(str(port))
+        result["selected"] = bool(selected.get("success"))
+        result["active_url"] = client.base_url
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+def close_headless_session(target: str, save: bool = True, force: bool = False) -> str:
+    """Close a managed session started by open_headless_session (refuses interactive IDA windows).
+
+    The worker saves while exiting; large databases may take minutes. A process that does not exit is
+    left running unless force=True (never forced after a failed close request with save=True).
+
+    Args:
+        target: Port ('13371'), PID, or exact binary filename of the managed session
+        save: Save the IDB before exiting (False discards unsaved changes)
+        force: Terminate the process if it has not exited after the wait
+    """
+    result = _headless_call(_headless.close_session, target, save=save, force=force)
+    closed_url = (result.get("instance") or {}).get("url")
+    if closed_url and closed_url.rstrip("/") == client.base_url.rstrip("/"):
+        remaining = _headless.list_live_instances()
+        if remaining:
+            result["reselected"] = client.select_instance(str(remaining[0].get("port"))).get("active_url")
+        else:
+            result["active_connection_closed"] = True
+    return json.dumps(result, indent=2)
+
+# ─── v7.0.0: Surgical Reverse-Engineering Primitives ─────────────────────────
+
+@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+def get_struct_field_xrefs(struct_name: str, field_name: str, limit: int = 200, offset: int = 0) -> str:
+    """List every code/data reference to one struct or union member (IDA 9.x member tid xrefs).
+
+    Args:
+        struct_name: Local type name of the struct/union
+        field_name: Member name, or its byte offset ('0x10' / '16')
+        limit: Max xrefs per page (1..1000, default 200)
+        offset: Pagination start index
+    """
+    return json.dumps(_get("/api/struct-field-xrefs", struct=struct_name, field=field_name,
+                           limit=limit, offset=offset), indent=2)
+
+
+@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+def patch_asm(ea: str, assembly: str, nop_pad: bool = False, dry_run: bool = False) -> str:
+    """Assemble instructions at an address and patch them in (IDA assembler, optional keystone-engine fallback).
+
+    Returns old/new bytes and disassembly. A patch that ends inside an existing instruction is reported;
+    nop_pad=True fills the rest of that instruction with NOPs. Creates an IDA undo point and is also
+    available as the reversible 'patch-asm' op in batch_mutations.
+
+    Args:
+        ea: Instruction start address (hex, symbol, or 'module+0xRVA')
+        assembly: One or more instructions separated by ';' or newlines, e.g. 'xor eax, eax; ret'
+        nop_pad: Pad up to the end of the last overwritten instruction with NOPs
+        dry_run: Assemble and validate only; do not modify the database
+    """
+    return json.dumps(_post("/api/patch-asm", {"ea": ea, "assembly": assembly, "nop_pad": nop_pad,
+                                                "dry_run": dry_run}), indent=2)
+
+
+@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+def search_instructions(
+    pattern: str,
+    start_ea: Optional[str] = None,
+    end_ea: Optional[str] = None,
+    limit: int = 200,
+    offset: int = 0,
+    regex: bool = False,
+    time_budget_sec: float = 10.0,
+) -> str:
+    """Search code segments for an instruction sequence, e.g. 'xor *, *; ret' or 'call *; test eax, eax; jz *'.
+
+    Elements are separated by ';'. Glob mode ('*' any text, '?' one char) matches whole normalized
+    instructions ('mnem op1, op2'); 'ret' also matches x86 'retn'. With regex=True each element is a
+    case-insensitive regular expression searched in the instruction text. The scan runs in short slices
+    so IDA stays responsive; when time_budget_sec expires, resume with start_ea=resume_start_ea.
+
+    Args:
+        pattern: ';'-separated instruction globs (or regexes when regex=True), up to 16 elements
+        start_ea: Optional scan start address
+        end_ea: Optional scan end address (exclusive)
+        limit: Max matches per page (1..1000)
+        offset: Number of matches to skip
+        regex: Treat each element as a regular expression
+        time_budget_sec: Scan time budget (0.5..60 seconds)
+    """
+    params = {"pattern": pattern, "limit": limit, "offset": offset, "regex": "1" if regex else "0",
+              "budget": time_budget_sec}
+    if start_ea:
+        params["start"] = start_ea
+    if end_ea:
+        params["end"] = end_ea
+    timeout = max(client.timeout, float(time_budget_sec) + 15.0)
+    return json.dumps(_checked(client.call_api("GET", "/api/search-insn", params, timeout=timeout)), indent=2)
+
+
+@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+def int_convert(values: Union[int, float, str, List[Union[int, float, str]]], size: int = 0) -> str:
+    """Exact number/byte conversions computed locally (no IDA call): never do bit math or endianness by hand.
+
+    Accepts one value or a list: ints, '0x..', '-0x..', '0b..', '0o..', 'DEADh', decimal strings, floats,
+    or byte strings ('de ad be ef', '\\xde\\xad'). Returns hex, unsigned_dec, signed_8/16/32/64,
+    le_bytes_hex, be_bytes_hex, ascii_preview, binary, float32 and float64 reinterpretations.
+
+    Args:
+        values: Single value or list of up to 256 values
+        size: Force width in bytes (1, 2, 4, 8, 16); 0 picks the smallest width that fits
+    """
+    try:
+        return json.dumps(convert_values(values, size or None), indent=2)
+    except ValueError as exc:
+        raise ToolError(json.dumps({"success": False, "error": str(exc)}))
+
+# ─── v7.0.0: Batch-First Reads ───────────────────────────────────────────────
+
+@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+def batch_query(operations_json: Union[str, List[dict]], max_response_bytes: int = 262144) -> str:
+    """Run up to 64 read operations in one round trip and get [{index, op, ea, ok, data, error}].
+
+    Supported ops: decompile, get_disassembly (end_ea, count), get_xrefs_to (exact, filter, xref_type),
+    get_xrefs_from (filter, xref_type), get_callers, get_callees, get_basic_blocks, analyze_function_context,
+    get_function_details, get_strings_used, get_instruction, read_bytes (size <= 4096). One failing op never
+    aborts the batch. Results beyond max_response_bytes are replaced by a truncation error.
+
+    Args:
+        operations_json: JSON array, e.g. '[{"op":"decompile","ea":"0x140001000"},{"op":"get_callers","ea":"main"}]'
+        max_response_bytes: Response budget (4096..4194304, default 262144)
+    """
+    operations = json.loads(operations_json) if isinstance(operations_json, str) else operations_json
+    if not isinstance(operations, list):
+        raise ValueError("operations_json must decode to a JSON array")
+    timeout = max(client.timeout, 300.0)
+    return json.dumps(_post("/api/batch-query", {"operations": operations,
+                                                 "max_response_bytes": max_response_bytes}, timeout=timeout), indent=2)
 
 # ─── Entry Point ─────────────────────────────────────────────────────────────
 

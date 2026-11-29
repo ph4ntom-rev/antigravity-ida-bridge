@@ -2,16 +2,24 @@
 
 ## 1. Exact `batch_mutations` Contract (`POST /api/batch`)
 
-**CRITICAL**: IDA Pro has no ACID database transaction. `batch_mutations(mutations, dry_run, mode)` accepts `1..256` JSON operations (`mutations` is a JSON array string in MCP) with **only these 6 `op` schemas**:
+**CRITICAL**: IDA Pro has no ACID database transaction. `batch_mutations(mutations, dry_run, mode)` accepts `1..256` JSON operations (`mutations` is a JSON array string in MCP) with **only these 8 `op` schemas** (v7.0.0):
 
 | `op` | Required Fields | Optional Fields | Allowed in `mode="rollback"`? |
 |:---|:---|:---|:---:|
 | `"rename-func"` | `"ea"`, `"name"` | — | **Yes** (saves & restores old name; rejects collisions without `SN_FORCE`) |
 | `"comment-func"` | `"ea"`, `"comment"` | `"repeatable"` (`bool`, default `true`) | **Yes** (saves & restores old repeatable/non-repeatable comment) |
 | `"comment"` | `"ea"`, `"comment"` | `"repeatable"` (`bool`, default `false`) | **Yes** (saves & restores old address comment) |
+| `"patch-bytes"` | `"ea"`, `"bytes"` (hex) | — | **Yes** (original bytes captured before the write, restored with readback check) |
+| `"patch-asm"` | `"ea"`, `"assembly"` (`;`-separated) | `"nop_pad"` (`bool`) | **Yes** (assembled at validation time; `ea` must be an item start; one patch per address per batch) |
 | `"rename-var"` | `"ea"`, `"old"`, `"new"` | — | **No** — requires `mode="best_effort"` (no compensation) |
 | `"create-struct"` | `"definition"` | — | **No** — requires `mode="best_effort"` (no compensation) |
 | `"set-type"` | `"ea"`, `"type"` (function C prototype) | — | **No** — requires `mode="best_effort"` (no compensation) |
+
+### Assembler patches (`patch_asm`)
+- Always preview: `patch_asm(ea, "xor eax, eax; ret", nop_pad=True, dry_run=True)` returns `old_bytes`, `new_bytes`, `overwritten_span`, `leftover_partial_bytes` and `old_disasm`.
+- `leftover_partial_bytes > 0` means the patch ends inside an existing instruction; rerun with `nop_pad=True` or extend the assembly.
+- IDA's x86 assembler rejects some forms (64-bit immediates, RIP-relative operands); install `keystone-engine` (`pip install .[asm]`) for those and for ARM/ARM64/MIPS/PPC.
+- Each real patch creates an IDA undo point; `undo` reverts it in GUI sessions.
 
 ### Retyping Local Variables + Renaming Functions Safely
 - **Local variable retyping (`set_variable_type`) is NOT supported inside `batch_mutations`** (passing `lvar-type` or `set_variable_type` fails validation).

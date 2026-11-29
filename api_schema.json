@@ -1,9 +1,9 @@
 {
   "meta": {
     "name": "ph4ntom IDA Bridge",
-    "version": "6.4.0",
+    "version": "7.0.0",
     "base_url": "http://127.0.0.1:13370",
-    "description": "Selected IDA Pro 9.5+ analysis, decompilation, class modeling, and dynamic debugging operations exposed via REST. Addresses accept hex strings or nonnegative JSON integers. Responses are JSON except the SSE event stream."
+    "description": "IDA Pro 9.5+ analysis, decompilation, class modeling, assembler patching, instruction search, batch reads, managed headless sessions, and dynamic debugging operations exposed via REST. Addresses accept hex strings, symbols, module+RVA expressions, or nonnegative JSON integers. Responses are JSON except the SSE event stream."
   },
   "system_prompt": "You are an expert reverse engineering AI agent with direct programmatic access to IDA Pro via the ph4ntom Bridge HTTP API. You can read disassembly, decompile functions, inspect types, modify the database, and run the debugger. Always use structured API calls when a dedicated endpoint exists. The /api/exec endpoint is disabled by default and may only be used when the user has explicitly enabled dynamic execution. When analyzing binaries: 1) Start with /api/info to understand the target. 2) Use /api/functions-page to browse functions. 3) Decompile interesting functions and analyze their ctree/microcode. 4) Follow cross-references to map call chains. 5) Rename and comment as you discover functionality. 6) Use /api/batch for bulk mutations. Verify hypotheses with xrefs, strings, and call graphs before drawing conclusions.",
   "capabilities": [
@@ -19,7 +19,13 @@
     "Full dynamic debugger control: backend selection, process/thread control, conditional/hardware breakpoints & watchpoints, stepping, registers, live memory map & search, instruction/function/basic-block tracing, exception handling, and event logs",
     "Optionally execute IDAPython scripts (/api/exec), debugger CLI commands (/api/dbg/cmd), and target Appcalls (/api/dbg/appcall) when explicitly enabled",
     "Batch mutations with preview and compensating rollback for supported name/comment operations",
-    "Manage segments, type libraries, bookmarks, and decompiler timeout"
+    "Manage segments, type libraries, bookmarks, and decompiler timeout",
+    "Assemble and patch instructions with length checks, NOP padding and reversible batch ops (patch-asm, patch-bytes)",
+    "Cross-references to individual struct/union members (IDA 9.x member tids)",
+    "Instruction-sequence search with globs or regex, paginated and time-sliced",
+    "Batch-first reads: up to 64 decompile/disasm/xref/CFG queries per request with a response budget",
+    "In-memory function/string scan cache invalidated by bridge writes and IDB hooks",
+    "Managed headless sessions (idalib or TVHEADLESS idat) with idle TTL, launched by the CLI/MCP supervisor"
   ],
   "endpoints": {
     "read": [
@@ -92,7 +98,12 @@
       {"method":"GET","path":"/api/function/<ea>/switch","desc":"Inspect switch/jump-table cases and target addresses","params":[{"name":"ea","in":"path"}],"returns":"ea, cases[{index,values,target}], count, default"},
       {"method":"GET","path":"/api/macro/analyze_context","desc":"Combined function analysis context (pseudocode, lvars, callers, callees, strings, xrefs, basic blocks)","params":[{"name":"ea","type":"string"}],"returns":"ea, name, pseudocode, lvars, callers, callees, strings, xrefs_to, basic_blocks"},
       {"method":"GET","path":"/api/schema","desc":"This schema (self-documenting API)","params":[],"returns":"this JSON object"},
-      {"method":"GET","path":"/api/wait-analysis","desc":"Block until auto-analysis completes","params":[],"returns":"success"}
+      {"method":"GET","path":"/api/wait-analysis","desc":"Block until auto-analysis completes","params":[],"returns":"success"},
+      {"method":"GET","path":"/api/struct-field-xrefs","desc":"Cross-references to one struct/union member via its IDA 9.x member tid","params":[{"name":"struct","type":"string"},{"name":"field","type":"string","note":"member name or byte offset"},{"name":"limit","type":"int","default":200},{"name":"offset","type":"int","default":0}],"returns":"struct, field, field_offset, field_type, tid, xrefs[{ea,module_rva,func,type,access,is_code,disasm}], total, has_more"},
+      {"method":"GET","path":"/api/search-insn","desc":"Paginated instruction-sequence search over code segments ('xor *, *; ret' globs or regex), sliced to keep IDA responsive","params":[{"name":"pattern","type":"string"},{"name":"start","type":"string","optional":true},{"name":"end","type":"string","optional":true},{"name":"limit","type":"int","default":200},{"name":"offset","type":"int","default":0},{"name":"regex","type":"bool","default":false},{"name":"budget","type":"float","default":10}],"returns":"matches[{ea,end_ea,func,instructions[{ea,text}]}], has_more, timed_out, resume_start_ea"},
+      {"method":"POST","path":"/api/batch-query","desc":"Up to 64 read operations in one request (decompile, get_disassembly, get_xrefs_to/from, get_callers/callees, get_basic_blocks, analyze_function_context, ...) with a response-size budget; allowed in read-only mode","body":{"operations":[{"op":"decompile","ea":"0x1000"}],"max_response_bytes":262144},"returns":"results[{index,op,ea,ok,data,error}], ok_count, error_count, truncated, response_bytes"},
+      {"method":"GET","path":"/api/cache","desc":"In-memory scan cache statistics (functions/strings snapshots, generation, hits, invalidations)","params":[],"returns":"generation, entries, hits, misses, invalidations, last_invalidation"},
+      {"method":"GET","path":"/api/session","desc":"Managed-session state (mode, idle TTL, idle time, in-flight requests)","params":[],"returns":"managed, headless, mode, idle_timeout_sec, idle_for_sec, inflight_requests, closing, pid"}
     ],
     "write": [
       {"method":"POST","path":"/api/function/<ea>/rename","desc":"Rename function","body":{"name":"string"}},
@@ -131,7 +142,7 @@
       {"method":"POST","path":"/api/undo","desc":"Undo last action","body":{}},
       {"method":"POST","path":"/api/redo","desc":"Redo action","body":{}},
       {"method":"POST","path":"/api/navigate","desc":"Move cursor to address","body":{"ea":"0x..."}},
-      {"method":"POST","path":"/api/batch","desc":"Prevalidate 1-256 mutations. dry_run previews without writes. Default rollback mode restores name/comment values on failure; inspect rollback results. rename-var, create-struct and set-type require best_effort mode without rollback","body":{"dry_run":false,"mode":"rollback","mutations":[{"op":"rename-func","ea":"0x...","name":"new_name"}]}},
+      {"method":"POST","path":"/api/batch","desc":"Prevalidated batch mutations. mode=rollback compensates rename-func, comment-func, comment, patch-bytes and patch-asm; mode=best_effort also allows rename-var, create-struct, set-type","body":{"dry_run":false,"mode":"rollback","mutations":[{"op":"rename-func","ea":"0x...","name":"new_name"}]}},
       {"method":"POST","path":"/api/exec","desc":"Execute IDAPython with full SDK access when IDA_BRIDGE_ALLOW_EXEC=1. Use result dict to return data. Print statements are captured.","body":{"script":"import ida_funcs\nresult['count'] = ida_funcs.get_func_qty()"}},
       {"method":"POST","path":"/api/decompiler/timeout","desc":"Set Hex-Rays decompiler timeout in seconds (0=default, IDA 9.5+)","body":{"seconds":30}},
       {"method":"POST","path":"/api/dbg/load","desc":"Load debugger backend (win32, linux, macos, gdb, windbg, bochs, etc.) and optional remote target","body":{"name":"win32","remote":false,"host":"","port":0}},
@@ -166,67 +177,18 @@
       {"method":"POST","path":"/api/dbg/breakpoints/import","desc":"Import and restore breakpoints from list or JSON file using module+RVA across ASLR","body":{"breakpoints":[],"clear_existing":false}},
       {"method":"POST","path":"/api/dbg/evidence","desc":"Capture and optionally save JSON forensic/debugging evidence bundle","body":{"ea":"0x1000","memory_ranges":[],"stack_bytes":128}},
       {"method":"POST","path":"/api/dbg/cmd","desc":"Send raw command to underlying debugger backend (WinDbg/GDB) when IDA_BRIDGE_ALLOW_EXEC=1","body":{"cmd":"!peb"}},
-      {"method":"POST","path":"/api/dbg/appcall","desc":"Execute target function via IDA Appcall in suspended process when IDA_BRIDGE_ALLOW_EXEC=1","body":{"ea":"0x1000","proto":"int __fastcall(int a1)","args":[1]}}
+      {"method":"POST","path":"/api/dbg/appcall","desc":"Execute target function via IDA Appcall in suspended process when IDA_BRIDGE_ALLOW_EXEC=1","body":{"ea":"0x1000","proto":"int __fastcall(int a1)","args":[1]}},
+      {"method":"POST","path":"/api/patch-asm","desc":"Assemble instructions at ea and patch them (IDA assembler, optional keystone-engine fallback) with span checks, optional NOP padding, dry run and an IDA undo point","body":{"ea":"0x1000","assembly":"xor eax, eax; ret","nop_pad":false,"dry_run":true},"returns":"old_bytes, new_bytes, assembled_size, overwritten_span, nop_padding, leftover_partial_bytes, old_disasm, new_disasm, engine"},
+      {"method":"POST","path":"/api/cache/clear","desc":"Invalidate cached function/string scans","body":{},"returns":"success, generation"},
+      {"method":"POST","path":"/api/session/close","desc":"Close a managed (supervisor-launched) session after an optional save; interactive sessions return 403","body":{"save":false},"returns":"success, closing, saved"}
     ]
   },
   "workflows": [
-    {
-      "name": "Analyze unknown binary",
-      "steps": [
-        "GET /api/info — understand target architecture",
-        "GET /api/strings — scan for interesting strings",
-        "GET /api/imports — check imported APIs for clues",
-        "GET /api/exports — find entry points",
-        "GET /api/functions-page?offset=0&limit=100 — browse functions",
-        "GET /api/function/<ea>/pseudocode — decompile interesting functions",
-        "GET /api/function/<ea>/strings-used — check what strings a function uses",
-        "POST /api/batch — rename and comment in bulk"
-      ]
-    },
-    {
-      "name": "Trace specific functionality",
-      "steps": [
-        "GET /api/strings?filter=keyword — find related strings",
-        "GET /api/function/<ea>/xrefs-to — find who references the string",
-        "GET /api/function/<ea>/pseudocode — read the referencing function",
-        "GET /api/function/<ea>/callers — trace upward",
-        "GET /api/function/<ea>/callees — trace downward",
-        "GET /api/function/<ea>/call-graph?depth=4 — visualize call tree"
-      ]
-    },
-    {
-      "name": "Deobfuscate function",
-      "steps": [
-        "GET /api/function/<ea>/pseudocode — read initial decompilation",
-        "GET /api/function/<ea>/ctree — inspect AST for patterns",
-        "GET /api/function/<ea>/microcode?maturity=0 — view unoptimized microcode",
-        "GET /api/function/<ea>/microcode?maturity=7 — view optimized microcode",
-        "Compare maturity levels to understand compiler/obfuscator transformations"
-      ]
-    },
-    {
-      "name": "Reconstruct C++ class",
-      "steps": [
-        "GET /api/search-bytes/<vtable_pattern> — find vtable",
-        "GET /api/vtable/<ea> — read virtual methods",
-        "GET /api/function/<ea>/pseudocode — analyze each virtual method",
-        "POST /api/struct/create — create class structure",
-        "POST /api/function/<ea>/set-type — apply this* parameter type",
-        "POST /api/batch — rename all methods"
-      ]
-    },
-    {
-      "name": "Dynamic analysis with debugger",
-      "steps": [
-        "POST /api/dbg/start — launch process",
-        "POST /api/dbg/breakpoint — set breakpoint at target",
-        "POST /api/dbg/continue — run until breakpoint",
-        "GET /api/dbg/regs — inspect register state",
-        "GET /api/dbg/memory/<ea>/<size> — read memory at runtime",
-        "POST /api/dbg/step-over — step through code",
-        "GET /api/dbg/stack — view call stack"
-      ]
-    }
+    {"name":"Analyze unknown binary","steps":["GET /api/info — understand target architecture","GET /api/strings — scan for interesting strings","GET /api/imports — check imported APIs for clues","GET /api/exports — find entry points","GET /api/functions-page?offset=0&limit=100 — browse functions","GET /api/function/<ea>/pseudocode — decompile interesting functions","GET /api/function/<ea>/strings-used — check what strings a function uses","POST /api/batch — rename and comment in bulk"]},
+    {"name":"Trace specific functionality","steps":["GET /api/strings?filter=keyword — find related strings","GET /api/function/<ea>/xrefs-to — find who references the string","GET /api/function/<ea>/pseudocode — read the referencing function","GET /api/function/<ea>/callers — trace upward","GET /api/function/<ea>/callees — trace downward","GET /api/function/<ea>/call-graph?depth=4 — visualize call tree"]},
+    {"name":"Deobfuscate function","steps":["GET /api/function/<ea>/pseudocode — read initial decompilation","GET /api/function/<ea>/ctree — inspect AST for patterns","GET /api/function/<ea>/microcode?maturity=0 — view unoptimized microcode","GET /api/function/<ea>/microcode?maturity=7 — view optimized microcode","Compare maturity levels to understand compiler/obfuscator transformations"]},
+    {"name":"Reconstruct C++ class","steps":["GET /api/search-bytes/<vtable_pattern> — find vtable","GET /api/vtable/<ea> — read virtual methods","GET /api/function/<ea>/pseudocode — analyze each virtual method","POST /api/struct/create — create class structure","POST /api/function/<ea>/set-type — apply this* parameter type","POST /api/batch — rename all methods"]},
+    {"name":"Dynamic analysis with debugger","steps":["POST /api/dbg/start — launch process","POST /api/dbg/breakpoint — set breakpoint at target","POST /api/dbg/continue — run until breakpoint","GET /api/dbg/regs — inspect register state","GET /api/dbg/memory/<ea>/<size> — read memory at runtime","POST /api/dbg/step-over — step through code","GET /api/dbg/stack — view call stack"]}
   ],
   "tips": [
     "Prefer dedicated endpoints; /api/exec requires IDA_BRIDGE_ALLOW_EXEC=1 and grants full IDAPython access",
@@ -236,6 +198,8 @@
     "Microcode maturity 0 shows raw translation, 7 shows fully optimized — useful for deobfuscation",
     "Debugger endpoints only work when a debug session is active",
     "Use /api/functions-page with pagination for large binaries (>5000 functions)",
-    "Strings-used endpoint is faster than searching xrefs manually for string references in a function"
+    "Strings-used endpoint is faster than searching xrefs manually for string references in a function",
+    "Use /api/batch-query to fetch decompilation, xrefs and CFGs for many functions in one round trip",
+    "Preview /api/patch-asm with dry_run=true; nop_pad=true fills the remainder of a partially overwritten instruction"
   ]
 }

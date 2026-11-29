@@ -79,8 +79,8 @@ def test_plugin_imports_with_stubbed_ida_and_writes_secure_token(monkeypatch, tm
     token = token_file.read_text(encoding="utf-8")
     assert token == plugin.AUTH_TOKEN
     assert len(token) == 64
-    assert len(plugin.GET_ROUTES) == 55
-    assert len(plugin.POST_ROUTES) == 67
+    assert len(plugin.GET_ROUTES) == 59
+    assert len(plugin.POST_ROUTES) == 71
 
 
 def test_http_security_defaults(monkeypatch, tmp_path):

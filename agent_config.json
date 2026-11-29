@@ -1,6 +1,6 @@
 {
   "name": "ph4ntom IDA Bridge",
-  "version": "6.4.0",
+  "version": "7.0.0",
   "description": "AI agent interface to IDA Pro 9.5+ reverse engineering and dynamic debugging environment",
   "bridge_url": "http://127.0.0.1:13370",
   "auth": {
@@ -8,7 +8,6 @@
     "token_file": "~/.ph4ntom_ida_bridge_token",
     "note": "Token is auto-generated when IDA plugin starts. Read from file and send as Authorization: Bearer <token>"
   },
-
   "integration_modes": {
     "ide_agent": {
       "description": "For AI IDE agents (Antigravity, Cursor, Windsurf, Claude Code). Includes portable SKILL.md + references in .agents/skills/ida-pro/.",
@@ -18,15 +17,31 @@
       "usage": "python cli.py <command> [args]"
     },
     "mcp_server": {
-      "description": "For MCP-compatible clients (Claude Desktop, Cursor, Cline, Antigravity). Exposes 131 native MCP tools.",
+      "description": "For MCP-compatible clients (Claude Desktop, Cursor, Cline, Antigravity). Exposes 138 native MCP tools, including open_headless_session for GUI-less sessions.",
       "entry": "mcp_server.py",
-      "config_claude": {"command": "python", "args": ["mcp_server.py"]},
-      "config_cursor": {"command": "python", "args": ["mcp_server.py"]}
+      "config_claude": {
+        "command": "python",
+        "args": [
+          "mcp_server.py"
+        ]
+      },
+      "config_cursor": {
+        "command": "python",
+        "args": [
+          "mcp_server.py"
+        ]
+      }
     },
     "standalone_agent": {
       "description": "Interactive agent with built-in AI. Supports 5 backends.",
       "entry": "agent.py",
-      "backends": ["ollama", "gemini", "openai", "anthropic", "deepseek"],
+      "backends": [
+        "ollama",
+        "gemini",
+        "openai",
+        "anthropic",
+        "deepseek"
+      ],
       "usage": "python agent.py --backend <name>"
     },
     "direct_api": {
@@ -36,16 +51,34 @@
       "example_post": "POST /api/exec {\"script\": \"print(idc.get_func_name(here()))\"}"
     }
   },
-
   "script_execution": {
     "endpoint": "POST /api/exec",
     "description": "The agent can generate arbitrary Python scripts and execute them inside IDA Pro in real-time. This is the most powerful tool — it gives full access to the IDA SDK.",
-    "body": {"script": "<python code>"},
+    "body": {
+      "script": "<python code>"
+    },
     "available_modules": [
-      "idc", "idaapi", "idautils", "ida_funcs", "ida_bytes", "ida_name",
-      "ida_hexrays", "ida_typeinf", "ida_segment", "ida_segregs",
-      "ida_dbg", "ida_idd", "ida_kernwin", "ida_nalt", "ida_ua", "ida_auto",
-      "ida_search", "ida_lines", "ida_xref", "ida_frame", "ida_ida"
+      "idc",
+      "idaapi",
+      "idautils",
+      "ida_funcs",
+      "ida_bytes",
+      "ida_name",
+      "ida_hexrays",
+      "ida_typeinf",
+      "ida_segment",
+      "ida_segregs",
+      "ida_dbg",
+      "ida_idd",
+      "ida_kernwin",
+      "ida_nalt",
+      "ida_ua",
+      "ida_auto",
+      "ida_search",
+      "ida_lines",
+      "ida_xref",
+      "ida_frame",
+      "ida_ida"
     ],
     "return_data": "Place results in the global 'result' dict: result['key'] = value",
     "stdout_capture": "print() output is captured and returned in response",
@@ -80,28 +113,160 @@
       "If an endpoint doesn't exist for what you need, generate a script instead"
     ]
   },
-
   "commands": {
-    "ping":      {"method": "GET",  "path": "/api/ping",      "description": "Check if bridge is online"},
-    "info":      {"method": "GET",  "path": "/api/info",      "description": "Binary metadata (name, arch, bits, entry, func count)"},
-    "functions": {"method": "GET",  "path": "/api/functions",  "description": "List all functions"},
-    "decompile": {"method": "GET",  "path": "/api/function/{ea}/pseudocode", "description": "Decompile function to C"},
-    "ctree":     {"method": "GET",  "path": "/api/function/{ea}/ctree",      "description": "Hex-Rays ctree AST"},
-    "microcode": {"method": "GET",  "path": "/api/function/{ea}/microcode",  "description": "Hex-Rays microcode IR"},
-    "callers":   {"method": "GET",  "path": "/api/function/{ea}/callers",    "description": "Functions that call this one"},
-    "callees":   {"method": "GET",  "path": "/api/function/{ea}/callees",    "description": "Functions called by this one"},
-    "xrefs":     {"method": "GET",  "path": "/api/function/{ea}/xrefs-to",   "description": "All cross-references to address"},
-    "strings":   {"method": "GET",  "path": "/api/strings",   "description": "All strings. Use ?filter= to search"},
-    "imports":   {"method": "GET",  "path": "/api/imports",   "description": "Imported functions"},
-    "exports":   {"method": "GET",  "path": "/api/exports",   "description": "Exported functions"},
-    "bytes":     {"method": "GET",  "path": "/api/bytes/{ea}/{size}", "description": "Read raw bytes"},
-    "structs":   {"method": "GET",  "path": "/api/structs",   "description": "All structures"},
-    "enums":     {"method": "GET",  "path": "/api/enums",     "description": "All enums"},
-    "segments":  {"method": "GET",  "path": "/api/segments",  "description": "Memory segments"},
-    "rename":    {"method": "POST", "path": "/api/function/{ea}/rename",  "body": {"name": "..."}, "description": "Rename function"},
-    "comment":   {"method": "POST", "path": "/api/function/{ea}/comment", "body": {"comment": "..."}, "description": "Set comment"},
-    "exec":      {"method": "POST", "path": "/api/exec", "body": {"script": "..."}, "description": "Execute IDAPython script"},
-    "undo":      {"method": "POST", "path": "/api/undo",      "description": "Undo last change"},
-    "save":      {"method": "POST", "path": "/api/save",      "description": "Save IDA database"}
+    "ping": {
+      "method": "GET",
+      "path": "/api/ping",
+      "description": "Check if bridge is online"
+    },
+    "info": {
+      "method": "GET",
+      "path": "/api/info",
+      "description": "Binary metadata (name, arch, bits, entry, func count)"
+    },
+    "functions": {
+      "method": "GET",
+      "path": "/api/functions",
+      "description": "List all functions"
+    },
+    "decompile": {
+      "method": "GET",
+      "path": "/api/function/{ea}/pseudocode",
+      "description": "Decompile function to C"
+    },
+    "ctree": {
+      "method": "GET",
+      "path": "/api/function/{ea}/ctree",
+      "description": "Hex-Rays ctree AST"
+    },
+    "microcode": {
+      "method": "GET",
+      "path": "/api/function/{ea}/microcode",
+      "description": "Hex-Rays microcode IR"
+    },
+    "callers": {
+      "method": "GET",
+      "path": "/api/function/{ea}/callers",
+      "description": "Functions that call this one"
+    },
+    "callees": {
+      "method": "GET",
+      "path": "/api/function/{ea}/callees",
+      "description": "Functions called by this one"
+    },
+    "xrefs": {
+      "method": "GET",
+      "path": "/api/function/{ea}/xrefs-to",
+      "description": "All cross-references to address"
+    },
+    "strings": {
+      "method": "GET",
+      "path": "/api/strings",
+      "description": "All strings. Use ?filter= to search"
+    },
+    "imports": {
+      "method": "GET",
+      "path": "/api/imports",
+      "description": "Imported functions"
+    },
+    "exports": {
+      "method": "GET",
+      "path": "/api/exports",
+      "description": "Exported functions"
+    },
+    "bytes": {
+      "method": "GET",
+      "path": "/api/bytes/{ea}/{size}",
+      "description": "Read raw bytes"
+    },
+    "structs": {
+      "method": "GET",
+      "path": "/api/structs",
+      "description": "All structures"
+    },
+    "enums": {
+      "method": "GET",
+      "path": "/api/enums",
+      "description": "All enums"
+    },
+    "segments": {
+      "method": "GET",
+      "path": "/api/segments",
+      "description": "Memory segments"
+    },
+    "rename": {
+      "method": "POST",
+      "path": "/api/function/{ea}/rename",
+      "body": {
+        "name": "..."
+      },
+      "description": "Rename function"
+    },
+    "comment": {
+      "method": "POST",
+      "path": "/api/function/{ea}/comment",
+      "body": {
+        "comment": "..."
+      },
+      "description": "Set comment"
+    },
+    "exec": {
+      "method": "POST",
+      "path": "/api/exec",
+      "body": {
+        "script": "..."
+      },
+      "description": "Execute IDAPython script"
+    },
+    "undo": {
+      "method": "POST",
+      "path": "/api/undo",
+      "description": "Undo last change"
+    },
+    "save": {
+      "method": "POST",
+      "path": "/api/save",
+      "description": "Save IDA database"
+    },
+    "batch_query": {
+      "method": "POST",
+      "path": "/api/batch-query",
+      "description": "Up to 64 read ops in one request: {operations:[{op,ea,...}], max_response_bytes}"
+    },
+    "search_insn": {
+      "method": "GET",
+      "path": "/api/search-insn",
+      "description": "Instruction sequence search: ?pattern=xor *, *; ret&limit=&offset=&regex=&budget="
+    },
+    "struct_field_xrefs": {
+      "method": "GET",
+      "path": "/api/struct-field-xrefs",
+      "description": "Xrefs to a struct member: ?struct=&field=&limit=&offset="
+    },
+    "patch_asm": {
+      "method": "POST",
+      "path": "/api/patch-asm",
+      "description": "Assemble and patch: {ea, assembly, nop_pad, dry_run}"
+    },
+    "session": {
+      "method": "GET",
+      "path": "/api/session",
+      "description": "Managed headless session state"
+    },
+    "cache": {
+      "method": "GET",
+      "path": "/api/cache",
+      "description": "Scan cache statistics"
+    }
+  },
+  "headless": {
+    "description": "Open binaries without an IDA window (idalib -> TVHEADLESS idat -> supervised GUI).",
+    "open": "python cli.py headless <binary> [--mode prefer_headless|prefer_gui|idalib|idat|gui] [--idle-timeout 3600]",
+    "close": "python cli.py headless-close <port|pid|filename> [--no-save]",
+    "check": "python cli.py headless --check",
+    "mcp_tools": [
+      "open_headless_session",
+      "close_headless_session"
+    ]
   }
 }

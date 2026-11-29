@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ph4ntom-ida-bridge"
-version = "6.4.0"
-description = "Local REST, CLI, MCP, and agent bridge for IDA Pro 9.5+"
+version = "7.0.0"
+description = "Local REST, CLI, MCP, headless and agent bridge for IDA Pro 9.5+"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
@@ -22,6 +22,7 @@ agents = [
   "openai>=1",
 ]
 swarm = ["google-genai>=1", "pydantic>=2,<3"]
+asm = ["keystone-engine>=0.9.2"]
 dev = ["flake8>=7,<8", "pytest>=8,<10"]
 
 [project.scripts]

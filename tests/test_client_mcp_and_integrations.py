@@ -126,9 +126,9 @@ def test_mcp_client_side_file_handling_and_class_params(monkeypatch, tmp_path):
     assert ("GET", "/api/class/Foo", {"ea": "0x1000", "render": "0", "no_bodies": "1"}) in api_calls
 
 
-def test_mcp_registers_all_131_tools_with_valid_annotations_and_routes(monkeypatch):
+def test_mcp_registers_all_138_tools_with_valid_annotations_and_routes(monkeypatch):
     tools = {t.name: t for t in asyncio.run(mcp_server.mcp.list_tools())}
-    assert len(tools) == 131
+    assert len(tools) == 138
     expected_new_33 = {
         "get_enum",
         "create_enum",

@@ -1,16 +1,50 @@
 # IDA test checklist
 
-## Automated verification for 6.4.0
+## Automated verification for 7.0.0
 
 ```powershell
-python -m pip install ".[dev,mcp]"
+python -m pip install -e ".[dev,mcp]"
+python -m compileall -q agent.py cli.py core ida_plugin integrations mcp_server.py server.py swarm_worker.py tests
+python -m flake8 . --select=F --exclude=.venv,build
 python -m pytest -q
-python -m flake8 . --select=F --exclude=.venv
+python verify_mcp.py          # expect 138 tools and 2 resources
 gcc tests/fixtures/batch_fixture.c -o batch_fixture.exe -O0 -g
 python tests/integration/run_ida.py --ida "C:\Path\To\IDA\idat.exe" --fixture batch_fixture.exe --report ida-results.json
 ```
 
-The licensed integration runner creates a disposable database, exercises SDK
+Unit tests stub the IDA SDK and cover the v7.0.0 surface: `int_convert`,
+`batch_query` (aliases, isolation, response budget, read-only access),
+`patch_asm` (literal rewriting, spans, NOP padding, dry run, keystone fallback,
+batch rollback), `get_struct_field_xrefs`, `search_instructions` (glob/regex,
+pagination, time budget), cache hits and invalidation (writes, IDB hooks,
+string refresh), managed-session close/idle expiry, authentication on every new
+route, the headless supervisor (path validation, child environment, argument
+lists, mode fallback, reuse, refusal to close interactive sessions) and
+`mcp-config` merging for JSON and TOML clients.
+
+## Live headless verification (IDA Pro 9.5)
+
+The supervisor needs an IDA 9.x installation; idalib additionally needs a
+Python 3.10+ interpreter that can import IDA's `idapro` package (the supervisor
+sets `IDADIR` and `PYTHONPATH=<IDA>\idalib\python` itself).
+
+```powershell
+python cli.py headless --check
+x86_64-w64-mingw32-gcc tests/fixtures/v7_fixture.c -O1 -g -o v7_fixture.exe
+python tests/integration/live_v7_smoke.py --fixture v7_fixture.exe --mode idalib --report idalib.json
+python tests/integration/live_v7_smoke.py --fixture v7_fixture.exe --mode idat --report idat.json
+```
+
+The live runner copies the fixture into a disposable directory, opens it through
+`core.headless.open_session`, checks version/managed flags, cached function
+pages, the cache endpoint, instruction search, `batch_query`, struct field
+xrefs, `patch_asm` (dry run, write, byte readback, patch list), cache
+invalidation, batch rollback of a failing `patch-asm` op, transparent reuse,
+and the MCP tools end to end, then closes the session with `save=false` and
+verifies that the process exited and left the registry. Never point it at a
+production database.
+
+The licensed integration runner (`run_ida.py`) creates a disposable database, exercises SDK
 reads/writes, tests batch preview and injected rollback failure, then saves,
 exits IDA, reopens the database in a second process and verifies persistent
 local-variable metadata, function names, structures and enum widths.
@@ -51,7 +85,7 @@ Existing differing files are backed up with a `.bak` suffix.
 
 1. Start IDA and load a test binary.
 2. Press `Ctrl+Shift+A`.
-3. Confirm the IDA output reports version 6 startup, the localhost URL, and a
+3. Confirm the IDA output reports version 7 startup, the localhost URL, and a
    token-file path. It must not print the token value.
 4. Run:
 
@@ -66,7 +100,7 @@ Expected `ping` fields include:
 ```json
 {
   "status": "ok",
-  "version": "6.4.0",
+  "version": "7.0.0",
   "auth_enabled": true,
   "dynamic_exec_enabled": false,
   "dbg_start_enabled": false
@@ -128,7 +162,7 @@ testing if dynamic execution is not required.
 python verify_mcp.py
 ```
 
-Expected: 131 tools and 2 resources. Then connect an MCP client using the absolute
+Expected: 138 tools and 2 resources. Then connect an MCP client using the absolute
 path to `mcp_server.py` (or `ph4ntom-mcp`) and run `ping`, `get_binary_info`, and `decompile`.
 
 ## 7. Shutdown test

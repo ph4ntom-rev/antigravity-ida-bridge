@@ -1,5 +1,126 @@
 # Changelog
 
+## 7.0.0 (2026-11-28)
+
+Major release. All 131 v6.4 MCP tools, REST routes and security defaults are
+unchanged; the additions below are opt-in.
+
+### Managed headless sessions
+- Added `core/headless.py`, a session supervisor used by the MCP server and the
+  CLI. `open_headless_session(binary_path, mode, auto_wait_analysis, idle_timeout_sec)`
+  and `ph4ntom-ida headless <binary>` start an idalib worker (`mode=prefer_headless`),
+  fall back to TVHEADLESS `idat`, then to a supervised GUI (`prefer_gui` reverses
+  the order; `idalib` / `idat` / `gui` force a backend).
+- Added `core/session_worker.py`. idalib and TVHEADLESS idat are single-threaded,
+  so the worker runs a kernel-thread task loop and the plugin's `_run_synced`
+  dispatches through a new `_MAIN_THREAD_EXECUTOR` hook instead of
+  `execute_sync`. TVHEADLESS idat is kept alive by the worker script until the
+  session is closed.
+- Workers bind a free port in `13370..13389`, reuse the plugin's 256-bit token
+  and owner-only token files, and register `managed`, `headless`,
+  `session_mode`, `idle_timeout_sec` and `idb_path` in
+  `~/.ph4ntom_ida_instances.json`. A binary (or IDB) that is already open in a
+  live GUI or worker is reused instead of relaunched.
+- Added `close_headless_session(target, save)` / `ph4ntom-ida headless-close`,
+  `POST /api/session/close` and `GET /api/session`. Only managed sessions can be
+  closed over HTTP; interactive IDA windows return HTTP 403. A rejected close
+  leaves the session open; forced termination is opt-in.
+- Managed headless sessions exit after `IDA_BRIDGE_IDLE_TIMEOUT` seconds without
+  authenticated requests (default 3600; 0 for a supervised GUI; saved unless
+  `IDA_BRIDGE_IDLE_SAVE=0`). Child environments drop `IDA_BRIDGE_DISABLE_AUTH`
+  and token overrides; `IDA_BRIDGE_ALLOW_EXEC` / `IDA_BRIDGE_ALLOW_DBG_START`
+  are inherited from the caller and never set by the supervisor.
+- Session logs are written to owner-only files in `~/.ph4ntom_ida_sessions/`
+  (`core/secure_fs.py` shares the plugin's protected-DACL file creation).
+
+### New analysis and patching primitives
+- `get_struct_field_xrefs(struct_name, field_name, limit, offset)` /
+  `GET /api/struct-field-xrefs`: xrefs to one struct/union member through its
+  IDA 9.x member tid (`tinfo_t.find_udm` + `get_udm_tid`), by name or byte
+  offset, with function, access kind, code flag and disassembly; scans are
+  capped at 200,000 xrefs.
+- `patch_asm(ea, assembly, nop_pad, dry_run)` / `POST /api/patch-asm`: assembles
+  `;`-separated instructions with `idautils.Assemble` (C-style `0x` literals are
+  rewritten to IDA syntax) and falls back to `keystone-engine` when installed
+  (`pip install .[asm]`; x86/x64, ARM/Thumb, ARM64, MIPS, PPC). Rejects
+  addresses inside an existing item and patches crossing a segment end, reports
+  the overwritten instruction span and leftover partial bytes, pads with NOPs on
+  request, returns old/new bytes and disassembly, recreates instructions, and
+  creates an IDA undo point (also added to `patch_bytes`).
+- `batch_mutations` accepts `patch-bytes` and `patch-asm` ops in `rollback`
+  mode; original bytes are captured before each write and restored with
+  readback verification on failure.
+- `search_instructions(pattern, start_ea, end_ea, limit, offset, regex,
+  time_budget_sec)` / `GET /api/search-insn`: `;`-separated instruction globs
+  (`xor *, *; ret`; `ret` also matches x86 `retn`) or regexes over code
+  segments, executed in 150 ms main-thread slices with a 0.5–60 s budget and a
+  `resume_start_ea` cursor.
+- `int_convert(values, size)`: local exact conversions (hex, unsigned, signed
+  8/16/32/64, LE/BE bytes, ASCII, binary, float32/float64, byte-string and float
+  inputs, up to 256 values); also `ph4ntom-ida int-convert`.
+
+### Batch-first reads and caching
+- `batch_query(operations_json, max_response_bytes)` / `POST /api/batch-query`:
+  up to 64 read ops (`decompile`, `get_disassembly`, `get_xrefs_to`,
+  `get_xrefs_from`, `get_callers`, `get_callees`, `get_basic_blocks`,
+  `analyze_function_context`, `get_function_details`, `get_strings_used`,
+  `get_instruction`, `read_bytes`) in one request, returning
+  `[{index, op, ea, ok, data, error}]`. Each op runs in its own main-thread
+  callback; results past the response budget (default 256 KiB, max 4 MiB) are
+  replaced by truncation errors. Allowed in read-only mode.
+- `list_functions`, `/api/functions` and `list_strings` reuse in-memory
+  snapshots. Every bridge write (`safe_write`), IDB hooks (renames,
+  function/segment changes, byte patches, database close) and
+  `refresh=1` string-list rebuilds invalidate them. Responses include `cached`;
+  `GET /api/cache` and `POST /api/cache/clear` expose and reset the cache.
+
+### Tooling
+- `ph4ntom-ida mcp-config --client claude|cursor|windsurf|codex|antigravity
+  [--install] [--config PATH] [--name NAME]` renders or merges the MCP entry.
+  JSON configs keep other servers, unrelated keys and user keys inside the entry;
+  Codex TOML keeps other tables and `.env` sub-tables and is re-validated with
+  `tomllib`. Invalid files are refused, a timestamped backup is written, and
+  writes are atomic. No token is written into client configs.
+- `ph4ntom-ida --version`; `ping` reports `managed_session`, `headless` and
+  `session_mode`; `/api/info` reports `idb_path`.
+- The HTTP server drains a bounded request body before answering 415 so Windows
+  clients receive the response instead of a connection reset.
+- MCP tools: 131 → 138. Documented REST endpoints: 142 → 150 (75 read, 75 write).
+
+### Hardening from the pre-release security audit
+- Readiness is matched by a per-launch `IDA_BRIDGE_SESSION_NONCE` returned by the
+  authenticated `GET /api/session`, not by `Popen.pid`, so venv/Store Python
+  launchers work and a foreign bridge on the chosen port is never adopted.
+- Children start with the private `~/.ph4ntom_ida_sessions` directory as cwd
+  (never the sample's directory), `IDADIR` pinned to the selected install, and
+  managed-session variables removed from `os.environ` after the plugin reads them.
+- The database is written once, by the exit path (idalib `close_database`,
+  idat save + `qexit`, GUI save-on-exit). `close_session` never terminates a
+  process after a rejected close request when `save=true`; forced termination is
+  opt-in (`force=true` / `--force`) and re-checks the registry entry.
+- A supervised GUI defaults to no idle TTL; GUI cursor activity counts as
+  activity; the watchdog never expires a session whose server was toggled off;
+  only authenticated requests extend the TTL; exit start is guarded by a lock.
+- `search_instructions` matching moved off the IDA main thread; glob matching is
+  linear-time (at most 8 `*` per element, 256 characters), regex mode rejects
+  nested quantifiers, and resume points at the start of a partial match window.
+- The scan cache is dropped when the server starts or stops, bypassed when IDB
+  hooks cannot be installed or a debugger is active (strings), and invalidated by
+  GUI Undo/Redo, rebases, function tail changes and function updates.
+- Bearer comparison runs on bytes (non-ASCII headers yield 401, not an
+  exception); read-only 403s drain the request body; `IDA_BRIDGE_PORT` is range
+  checked and token files use the bound port.
+- `patch_asm` requires `ea`; batches reject overlapping patch ranges; patch-asm
+  rollback re-decodes instructions; struct field offsets parse as hex (`0x`) or
+  decimal with a 32-bit bound.
+- `int_convert`: `1e5` is reported as a float (with a note), `0bad` parses as hex,
+  `size` smaller than the byte input is rejected, non-finite inputs serialize as
+  strings.
+- `mcp-config` backups keep the original file mode; Codex TOML edits require
+  `tomllib` (3.11+) or `tomli`.
+- Session filename matching for `close_headless_session` must be unambiguous;
+  session logs get a random suffix and are pruned after 7 days.
+
 ## 6.4.0 (2026-11-13)
 
 ### Security & Isolation

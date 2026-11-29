@@ -35,6 +35,21 @@ python cli.py api GET /api/function/0x140001000/microcode --param maturity=0
 python cli.py api POST /api/function/0x140001000/rename --body "{\"name\":\"init_network\"}"
 ```
 
+Headless sessions and v7.0.0 primitives:
+
+```bash
+python cli.py headless --check                         # idalib / idat availability
+python cli.py headless C:/samples/target.exe           # background session, prints port/pid
+python cli.py instances                                # registry incl. managed/headless flags
+python cli.py --url http://127.0.0.1:13371 info        # talk to a specific session
+python cli.py headless-close 13371 --no-save           # managed sessions only
+python cli.py api POST /api/batch-query --body "{\"operations\":[{\"op\":\"decompile\",\"ea\":\"main\"}]}"
+python cli.py api GET /api/search-insn --param "pattern=xor *, *; ret"
+python cli.py api GET /api/struct-field-xrefs --param struct=Config --param field=flags
+python cli.py api POST /api/patch-asm --body "{\"ea\":\"0x140001480\",\"assembly\":\"nop\",\"dry_run\":true}"
+python cli.py int-convert 0xfffffffe "de ad be ef"
+```
+
 Dynamic execution, when explicitly enabled:
 
 ```bash
